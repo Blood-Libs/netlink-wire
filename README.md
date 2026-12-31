@@ -138,6 +138,27 @@ let wire: Vec<u8> = w.finish()?
 - Host byte order assumes little-endian targets (`x86_64`, `aarch64`, `wasm32`), matching Linux modern targets and `netlink-packet-core`'s little-endian wire vectors; network-byte-order attributes (`NLA_F_NET_BYTEORDER`) use explicit big-endian readers/writers.
 - Socket I/O (`AF_NETLINK` syscalls) is intentionally out of scope to keep the core codec `caps: []` and freestanding `wasm32-unknown-unknown` compatible.
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `netlink-packet-core` 1.0.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`9210026763045938511`), ABBA interleaving, and `5×` liveness gates. Full harness and all 164 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 160-netlink-wire Benchmark Workload (Linux Kernel Netlink RFC 3549 + NLA + Genl + Rtnetlink)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.153 ms/call | 0.156 ms/call | **Blood 1.02× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1860 KiB | 2412 KiB | -23% |
+| **Native ELF binary** (stripped release) | 145.6 KiB | 306.5 KiB | -53% |
+| **Release build time** (cold) | 1.6s | 2.4s | 1.5× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.160 ms/call | 0.204 ms/call | **Blood 1.28× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 6.4 KiB / **2.9 KiB** | 39.8 KiB / 16.0 KiB | -82% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 4.8 KiB / **2.4 KiB** | 35.8 KiB / 15.7 KiB | -85% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=39 executed=39 passed=39 failed=0 skipped=0 refused=0` (1.01s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.02× faster natively** (`0.153 ms` vs `0.156 ms`) and **Blood is 1.28× faster in WASM32** (-85% `Oz` gz), with `0 unsafe`, `caps: []`, -53% native ELF, and -23% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## License
 
 Licensed under the MIT License (`LICENSE`). See `NOTICE.md` for upstream attribution to `rust-netlink/netlink-packet-core`.
