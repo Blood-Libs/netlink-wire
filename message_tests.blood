@@ -1,0 +1,478 @@
+/// Unit and RFC 3549 / Linux kernel capture tests for `NetlinkHeader`,
+/// `NetlinkMessageView`, `NetlinkMessageIter`, `ErrorMessageView`,
+/// `DoneMessageView`, `OverrunMessageView`, and `ExtAckAttrView`.
+namespace netlink_wire
+
+test "header_parse_and_emit_real_ip_link_show_capture" {
+    // Real tcpdump capture of `ip link show` (from netlink-packet-core/src/header.rs).
+    let pkt: [u8; 40] = [
+        0x28u8, 0x00u8, 0x00u8, 0x00u8, // length = 40
+        0x12u8, 0x00u8,                 // type = 18 (RTM_GETLINK)
+        0x01u8, 0x03u8,                 // flags = NLM_F_REQUEST | NLM_F_ROOT | NLM_F_MATCH
+        0x34u8, 0x0eu8, 0xf9u8, 0x5au8, // seq = 1526271540
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, // pid = 0
+        // 16B ifinfomsg payload
+        0x11u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        // 8B NLA: len=8, type=29 (IFLA_EXT_MASK), value=1 (u32)
+        0x08u8, 0x00u8, 0x1du8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+
+    let msg: NetlinkMessageView = NetlinkMessageView.parse(pkt)?
+    assert msg.header.length == 40u32
+    assert msg.header.message_type == RTM_GETLINK
+    assert msg.header.flags == (NLM_F_REQUEST | NLM_F_ROOT | NLM_F_MATCH)
+    assert msg.header.sequence_number == 1_526_271_540u32
+    assert msg.header.port_number == 0u32
+    assert msg.header.is_request()
+    assert !msg.header.is_multipart()
+    assert !msg.header.is_control()
+    assert msg.payload_len() == 24u64
+    assert msg.raw.len() == 40u64
+
+    // Decode embedded IfInfoHeader + IFLA_EXT_MASK NLA
+    let ifi: IfInfoMessageView = IfInfoMessageView.parse(msg.payload)?
+    assert ifi.header.family == AF_PACKET
+    let it: NlaIter = ifi.nla_iter()
+    let .Some(nla) = it.next()? else { assert false; return }
+    assert nla.kind() == IFLA_EXT_MASK
+    assert nla.as_u32()? == 1u32
+    assert it.next()? is .None
+
+    // Header write_into reproduces bytes 0..16 identically
+    let out_hdr: [u8; 16] = [0u8; 16]
+    msg.header.write_into(mut out_hdr)?
+    assert slice_eq(out_hdr, pkt[0u64..16u64])
+}
+
+test "header_flags_and_constructors" {
+    let h0: NetlinkHeader = NetlinkHeader.new(
+        NLM_F_REQUEST | NLM_F_MULTI | NLM_F_ACK | NLM_F_ECHO | NLM_F_DUMP_INTR | NLM_F_DUMP_FILTERED | NLM_F_CAPPED | NLM_F_ACK_TLVS,
+        99u32,
+        1234u32,
+    )
+    assert h0.length == 0u32
+    assert h0.message_type == 0u16
+    assert h0.is_request()
+    assert h0.is_multipart()
+    assert h0.is_ack()
+    assert h0.is_echo()
+    assert h0.is_dump_intr()
+    assert h0.is_dump_filtered()
+    assert h0.is_capped()
+    assert h0.has_ack_tlvs()
+    assert h0.is_control()
+
+    let h1: NetlinkHeader = NetlinkHeader.from_wire(32u32, NLMSG_MIN_TYPE, 0u16, 1u32, 2u32)
+    assert !h1.is_control()
+    assert !h1.is_request()
+    assert !h1.is_multipart()
+    assert !h1.is_ack()
+    assert !h1.is_echo()
+    assert !h1.is_dump_intr()
+    assert !h1.is_dump_filtered()
+    assert !h1.is_capped()
+    assert !h1.has_ack_tlvs()
+}
+
+test "multipart_stream_ending_in_done_with_4b_alignment" {
+    let w: NetlinkWriter = NetlinkWriter.new()
+    // 1. RTM_NEWLINK with NLM_F_MULTI
+    w.begin_rtnetlink(
+        RTM_NEWLINK,
+        NLM_F_MULTI,
+        77u32,
+        5555u32,
+        .IfInfo(IfInfoHeader.new(AF_UNSPEC, 1u16, 2i32, IFF_UP | IFF_RUNNING, 0u32)),
+    )?
+    w.write_nla_str(IFLA_IFNAME, "eth0")?
+    w.write_nla_u32(IFLA_MTU, 1500u32)
+    w.end_message()?
+
+    // 2. Unaligned payload message (length = 16 + 5 = 21 -> padded to 24 in stream)
+    w.begin_message(40u16, NLM_F_MULTI, 77u32, 5555u32)?
+    w.write_bytes([0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8])
+    w.end_message()?
+
+    // 3. NLMSG_DONE terminator
+    w.write_done(0u16, 77u32, 5555u32, .Some(0i32), [])?
+
+    let wire: Vec<u8> = w.finish()?
+    let it: NetlinkMessageIter = NetlinkMessageIter.new(wire.view_of())
+
+    let .Some(m1) = it.next()? else { assert false; return }
+    assert m1.header.message_type == RTM_NEWLINK
+    assert m1.header.is_multipart()
+    assert m1.header.sequence_number == 77u32
+    let ifi: IfInfoMessageView = IfInfoMessageView.parse(m1.payload)?
+    assert ifi.header.index == 2i32
+
+    let .Some(m2) = it.next()? else { assert false; return }
+    assert m2.header.message_type == 40u16
+    assert m2.header.length == 21u32
+    assert m2.aligned_len() == 24u64
+    assert slice_eq(m2.payload, [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8])
+
+    let .Some(m3) = it.next()? else { assert false; return }
+    assert m3.is_done()
+    assert m3.header.is_multipart()
+    let done: DoneMessageView = m3.as_done()?
+    assert done.has_code
+    assert done.code == 0i32
+    assert done.code_opt() == .Some(0i32)
+    assert done.extended_ack.len() == 0u64
+
+    assert it.next()? is .None
+    assert it.is_done()
+    assert it.position() == wire.len()
+}
+
+test "error_message_ack_code_zero_returns_none" {
+    let orig_hdr: [u8; 16] = [0u8; 16]
+    NetlinkHeader.from_wire(40u32, RTM_GETLINK, NLM_F_REQUEST | NLM_F_ACK, 101u32, 42u32)
+        .write_into(mut orig_hdr)?
+
+    let w: NetlinkWriter = NetlinkWriter.new()
+    w.write_error(0u16, 101u32, 42u32, 0i32, orig_hdr, [])?
+    let wire: Vec<u8> = w.finish()?
+
+    let msg: NetlinkMessageView = NetlinkMessageView.parse(wire.view_of())?
+    assert msg.is_error()
+    let err: ErrorMessageView = msg.as_error()?
+    assert err.is_ack()
+    assert err.raw_code == 0i32
+    assert err.code is .None
+    assert err.errno() == 0u32
+    assert err.orig_header.len() == 16u64
+    assert err.ext_ack_nlas.len() == 0u64
+
+    let .Some(eh) = err.orig_netlink_header()? else { assert false; return }
+    assert eh.length == 40u32
+    assert eh.message_type == RTM_GETLINK
+    assert eh.sequence_number == 101u32
+    assert eh.port_number == 42u32
+}
+
+test "error_message_negative_errno_and_i32_min_safety" {
+    let orig_hdr: [u8; 16] = [0u8; 16]
+    NetlinkHeader.from_wire(16u32, RTM_DELLINK, NLM_F_REQUEST, 5u32, 99u32)
+        .write_into(mut orig_hdr)?
+
+    let w: NetlinkWriter = NetlinkWriter.new()
+    w.write_error(0u16, 5u32, 99u32, -2i32, orig_hdr, [])?
+    let wire: Vec<u8> = w.finish()?
+
+    let msg: NetlinkMessageView = NetlinkMessageView.parse(wire.view_of())?
+    let err: ErrorMessageView = msg.as_error()?
+    assert !err.is_ack()
+    assert err.raw_code == -2i32
+    assert err.code == .Some(-2i32)
+    assert err.errno() == 2u32
+
+    // Malformed i32.MIN errno must never trap on abs
+    let min_payload: [u8; 4] = [0x00u8, 0x00u8, 0x00u8, 0x80u8]
+    let min_err: ErrorMessageView = ErrorMessageView.parse(min_payload, 0u16)?
+    assert min_err.raw_code == std.i32.MIN
+    assert min_err.code == .Some(std.i32.MIN)
+    assert min_err.errno() == 0x8000_0000u32
+    assert min_err.orig_netlink_header()? is .None
+}
+
+test "real_nlmon_error_ext_ack_capture_and_roundtrip" {
+    // Captured with nlmon (from netlink-packet-core/src/message.rs):
+    // NLMSG_ERROR with NLM_F_ACK_TLVS, code=-22, embedded 28B CTRL_CMD_GETPOLICY request,
+    // NLMSGERR_ATTR_MSG="invalid attribute length", NLMSGERR_ATTR_OFFS=20, nested NLMSGERR_ATTR_POLICY.
+    let pkt: [u8; 124] = [
+        0x7cu8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x02u8,
+        0x2au8, 0x00u8, 0x00u8, 0x00u8, 0x97u8, 0x05u8, 0x00u8, 0x00u8,
+        0xeau8, 0xffu8, 0xffu8, 0xffu8, 0x1cu8, 0x00u8, 0x00u8, 0x00u8,
+        0x10u8, 0x00u8, 0x05u8, 0x03u8, 0x2au8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x0au8, 0x01u8, 0x00u8, 0x00u8,
+        0x08u8, 0x00u8, 0x01u8, 0x00u8, 0x10u8, 0x00u8, 0x00u8, 0x00u8,
+        0x1du8, 0x00u8, 0x01u8, 0x00u8, 0x69u8, 0x6eu8, 0x76u8, 0x61u8,
+        0x6cu8, 0x69u8, 0x64u8, 0x20u8, 0x61u8, 0x74u8, 0x74u8, 0x72u8,
+        0x69u8, 0x62u8, 0x75u8, 0x74u8, 0x65u8, 0x20u8, 0x6cu8, 0x65u8,
+        0x6eu8, 0x67u8, 0x74u8, 0x68u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x08u8, 0x00u8, 0x02u8, 0x00u8, 0x14u8, 0x00u8, 0x00u8, 0x00u8,
+        0x24u8, 0x00u8, 0x04u8, 0x80u8, 0x0cu8, 0x00u8, 0x04u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x0cu8, 0x00u8, 0x05u8, 0x00u8, 0xffu8, 0xffu8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x08u8, 0x00u8, 0x01u8, 0x00u8,
+        0x03u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+
+    let msg: NetlinkMessageView = NetlinkMessageView.parse(pkt)?
+    assert msg.header.length == 124u32
+    assert msg.header.message_type == NLMSG_ERROR
+    assert msg.header.flags == NLM_F_ACK_TLVS
+    assert msg.header.sequence_number == 42u32
+    assert msg.header.port_number == 1431u32
+
+    let err: ErrorMessageView = msg.as_error()?
+    assert err.code == .Some(-22i32)
+    assert err.errno() == 22u32
+    assert err.orig_header.len() == 28u64
+
+    let .Some(amsg) = err.ext_ack_msg()? else { assert false; return }
+    assert slice_eq(amsg, "invalid attribute length")
+    assert err.ext_ack_offset()? == .Some(20u32)
+
+    // Traverse all 3 extended ACK NLAs including nested POLICY
+    let it: NlaIter = err.ext_ack_iter()
+    let .Some(a1) = it.next()? else { assert false; return }
+    let .Msg(mbytes) = ExtAckAttrView.parse(a1)? else { assert false; return }
+    assert slice_eq(mbytes, "invalid attribute length")
+
+    let .Some(a2) = it.next()? else { assert false; return }
+    assert ExtAckAttrView.parse(a2)? == .Offset(20u32)
+
+    let .Some(a3) = it.next()? else { assert false; return }
+    assert a3.is_nested()
+    let .Policy(pbytes) = ExtAckAttrView.parse(a3)? else { assert false; return }
+    let pit: NlaIter = NlaIter.new(pbytes)
+    let .Some(p1) = pit.next()? else { assert false; return }
+    assert p1.kind() == 4u16 && p1.as_u64()? == 0u64
+    let .Some(p2) = pit.next()? else { assert false; return }
+    assert p2.kind() == 5u16 && p2.as_u64()? == 65535u64
+    let .Some(p3) = pit.next()? else { assert false; return }
+    assert p3.kind() == 1u16 && p3.as_u32()? == 3u32
+    assert pit.next()? is .None
+    assert it.next()? is .None
+
+    // Byte-for-byte re-emission round-trip!
+    let nw: NlaWriter = NlaWriter.new()
+    nw.write_str(NLMSGERR_ATTR_MSG, "invalid attribute length")?
+    nw.write_u32(NLMSGERR_ATTR_OFFS, 20u32)
+    nw.begin_nested(NLMSGERR_ATTR_POLICY)?
+    nw.write_u64(4u16, 0u64)
+    nw.write_u64(5u16, 65535u64)
+    nw.write_u32(1u16, 3u32)
+    nw.end_nested()?
+    let ext_bytes: Vec<u8> = nw.finish()?
+
+    let mw: NetlinkWriter = NetlinkWriter.new()
+    mw.write_error(0u16, 42u32, 1431u32, -22i32, err.orig_header, ext_bytes.view_of())?
+    let reemitted: Vec<u8> = mw.finish()?
+    assert slice_eq(reemitted.view_of(), pkt)
+}
+
+test "error_capped_with_cookie_missing_type_and_missing_nest" {
+    let orig_hdr: [u8; 16] = [0u8; 16]
+    NetlinkHeader.from_wire(64u32, RTM_NEWROUTE, NLM_F_REQUEST | NLM_F_ACK, 88u32, 12u32)
+        .write_into(mut orig_hdr)?
+
+    let nw: NlaWriter = NlaWriter.new()
+    nw.write_str(NLMSGERR_ATTR_MSG, "missing gateway")?
+    nw.write_attr(NLMSGERR_ATTR_COOKIE, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x01u8])?
+    nw.write_u32(NLMSGERR_ATTR_MISS_TYPE, 5u32)
+    nw.write_u32(NLMSGERR_ATTR_MISS_NEST, 32u32)
+    let ext: Vec<u8> = nw.finish()?
+
+    let mw: NetlinkWriter = NetlinkWriter.new()
+    mw.write_error(NLM_F_CAPPED, 88u32, 12u32, -22i32, orig_hdr, ext.view_of())?
+    let wire: Vec<u8> = mw.finish()?
+
+    let msg: NetlinkMessageView = NetlinkMessageView.parse(wire.view_of())?
+    assert msg.header.flags == (NLM_F_CAPPED | NLM_F_ACK_TLVS)
+    let err: ErrorMessageView = msg.as_error()?
+    assert err.orig_header.len() == 16u64
+    let .Some(m) = err.ext_ack_msg()? else { assert false; return }
+    assert slice_eq(m, "missing gateway")
+    let .Some(c) = err.ext_ack_cookie()? else { assert false; return }
+    assert slice_eq(c, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x01u8])
+    assert err.ext_ack_missing_type()? == .Some(5u32)
+    assert err.ext_ack_missing_nest()? == .Some(32u32)
+}
+
+test "error_unaligned_original_request_padded_before_ext_ack" {
+    // 17-byte echoed original request (16B header + 1B payload) -> padded to 20B before ext ack NLAs
+    let req: [u8; 17] = [0u8; 17]
+    NetlinkHeader.from_wire(17u32, 30u16, NLM_F_REQUEST, 1u32, 2u32).write_into(mut req)?
+    req[16u64] = 0xAAu8
+
+    let nw: NlaWriter = NlaWriter.new()
+    nw.write_str(NLMSGERR_ATTR_MSG, "unaligned req")?
+    let ext: Vec<u8> = nw.finish()?
+
+    let mw: NetlinkWriter = NetlinkWriter.new()
+    mw.write_error(0u16, 1u32, 2u32, -13i32, req, ext.view_of())?
+    let wire: Vec<u8> = mw.finish()?
+
+    let msg: NetlinkMessageView = NetlinkMessageView.parse(wire.view_of())?
+    let err: ErrorMessageView = msg.as_error()?
+    assert err.code == .Some(-13i32)
+    assert err.orig_header.len() == 17u64
+    assert err.orig_header[16u64] == 0xAAu8
+    let .Some(s) = err.ext_ack_msg()? else { assert false; return }
+    assert slice_eq(s, "unaligned req")
+}
+
+test "real_nlmon_done_ext_ack_capture_and_roundtrip" {
+    // Captured with nlmon (from netlink-packet-core/src/message.rs):
+    // NLMSG_DONE with NLM_F_MULTI | NLM_F_ACK_TLVS, code=-22, msg="Filter by device index not supported for link dumps"
+    let pkt: [u8; 76] = [
+        0x4cu8, 0x00u8, 0x00u8, 0x00u8, 0x03u8, 0x00u8, 0x02u8, 0x02u8,
+        0x34u8, 0x12u8, 0x00u8, 0x00u8, 0x54u8, 0x64u8, 0x00u8, 0x00u8,
+        0xeau8, 0xffu8, 0xffu8, 0xffu8, 0x38u8, 0x00u8, 0x01u8, 0x00u8,
+        0x46u8, 0x69u8, 0x6cu8, 0x74u8, 0x65u8, 0x72u8, 0x20u8, 0x62u8,
+        0x79u8, 0x20u8, 0x64u8, 0x65u8, 0x76u8, 0x69u8, 0x63u8, 0x65u8,
+        0x20u8, 0x69u8, 0x6eu8, 0x64u8, 0x65u8, 0x78u8, 0x20u8, 0x6eu8,
+        0x6fu8, 0x74u8, 0x20u8, 0x73u8, 0x75u8, 0x70u8, 0x70u8, 0x6fu8,
+        0x72u8, 0x74u8, 0x65u8, 0x64u8, 0x20u8, 0x66u8, 0x6fu8, 0x72u8,
+        0x20u8, 0x6cu8, 0x69u8, 0x6eu8, 0x6bu8, 0x20u8, 0x64u8, 0x75u8,
+        0x6du8, 0x70u8, 0x73u8, 0x00u8,
+    ]
+
+    let msg: NetlinkMessageView = NetlinkMessageView.parse(pkt)?
+    assert msg.header.length == 76u32
+    assert msg.header.message_type == NLMSG_DONE
+    assert msg.header.flags == (NLM_F_ACK_TLVS | NLM_F_MULTI)
+    assert msg.header.sequence_number == 0x1234u32
+    assert msg.header.port_number == 0x6454u32
+
+    let .Done(done) = msg.as_payload()? else { assert false; return }
+    assert done.has_code
+    assert done.code == -22i32
+    let .Some(s) = done.ext_ack_msg()? else { assert false; return }
+    assert slice_eq(s, "Filter by device index not supported for link dumps")
+
+    // Re-emit and compare byte-for-byte
+    let nw: NlaWriter = NlaWriter.new()
+    nw.write_str(NLMSGERR_ATTR_MSG, "Filter by device index not supported for link dumps")?
+    let ext: Vec<u8> = nw.finish()?
+
+    let mw: NetlinkWriter = NetlinkWriter.new()
+    mw.write_done(0u16, 0x1234u32, 0x6454u32, .Some(-22i32), ext.view_of())?
+    let reemitted: Vec<u8> = mw.finish()?
+    assert slice_eq(reemitted.view_of(), pkt)
+}
+
+test "zero_sized_done_and_done_without_multipart_flag" {
+    // 1. Zero-sized NLMSG_DONE (16B total)
+    let mw: NetlinkWriter = NetlinkWriter.new()
+    mw.write_done(0u16, 7u32, 9u32, .None, [])?
+    let wire: Vec<u8> = mw.finish()?
+    assert wire.len() == 16u64
+
+    let msg: NetlinkMessageView = NetlinkMessageView.parse(wire.view_of())?
+    let .Done(done) = msg.as_payload()? else { assert false; return }
+    assert !done.has_code
+    assert done.code_opt() is .None
+    assert done.extended_ack.len() == 0u64
+
+    // 2. NLMSG_DONE without NLM_F_MULTI is classified as Inner (netlink-packet-core 1.0.0 parity)
+    let raw: [u8; 20] = [0u8; 20]
+    NetlinkHeader.from_wire(20u32, NLMSG_DONE, 0u16, 0u32, 0u32).write_into(mut raw)?
+    raw[16u64] = 1u8
+    raw[17u64] = 2u8
+    raw[18u64] = 3u8
+    raw[19u64] = 4u8
+    let m2: NetlinkMessageView = NetlinkMessageView.parse(raw)?
+    let .Inner(inner) = m2.as_payload()? else { assert false; return }
+    assert slice_eq(inner, [1u8, 2u8, 3u8, 4u8])
+}
+
+test "noop_and_overrun_messages_in_stream" {
+    let mw: NetlinkWriter = NetlinkWriter.new()
+    mw.write_noop(0u16, 10u32, 20u32)?
+    mw.write_overrun(0u16, 11u32, 20u32, [0x01u8, 0x02u8, 0x03u8])?
+    mw.write_noop(NLM_F_ECHO, 12u32, 20u32)?
+    let wire: Vec<u8> = mw.finish()?
+
+    let it: NetlinkMessageIter = NetlinkMessageIter.new(wire.view_of())
+    let .Some(m1) = it.next()? else { assert false; return }
+    assert m1.is_noop()
+    assert m1.as_payload()? is .Noop
+
+    let .Some(m2) = it.next()? else { assert false; return }
+    assert m2.is_overrun()
+    assert m2.header.length == 19u32
+    let .Overrun(ov) = m2.as_payload()? else { assert false; return }
+    assert slice_eq(ov.data, [0x01u8, 0x02u8, 0x03u8])
+
+    let .Some(m3) = it.next()? else { assert false; return }
+    assert m3.is_noop()
+    assert m3.header.is_echo()
+    assert m3.header.sequence_number == 12u32
+    assert it.next()? is .None
+}
+
+test "message_rejection_truncated_and_invalid_lengths" {
+    // Buffer < 16B
+    let r1: Result<NetlinkMessageView, NetlinkError> = try NetlinkMessageView.parse([0u8; 15])
+    assert r1 is .Err(.Truncated { needed: 16u64, available: 15u64 })
+
+    // nlmsg_len == 0 (< 16)
+    let b0: [u8; 16] = [0u8; 16]
+    let r2: Result<NetlinkMessageView, NetlinkError> = try NetlinkMessageView.parse(b0)
+    assert r2 is .Err(.InvalidMessageLength { length: 0u32, available: 16u64 })
+
+    // nlmsg_len == 15 (< 16)
+    let b15: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut b15, 0u64, 15u32)
+    let r3: Result<NetlinkMessageView, NetlinkError> = try NetlinkMessageView.parse(b15)
+    assert r3 is .Err(.InvalidMessageLength { length: 15u32, available: 16u64 })
+
+    // nlmsg_len == 40 > buffer 24B
+    let b24: [u8; 24] = [0u8; 24]
+    std.bytes.store_u32_le_slice(mut b24, 0u64, 40u32)
+    let r4: Result<NetlinkMessageView, NetlinkError> = try NetlinkMessageView.parse(b24)
+    assert r4 is .Err(.InvalidMessageLength { length: 40u32, available: 24u64 })
+
+    // Truncated stream padding (nlmsg_len=17, buf=18 -> missing 2 bytes of 4B alignment pad)
+    let b18: [u8; 18] = [0u8; 18]
+    std.bytes.store_u32_le_slice(mut b18, 0u64, 17u32)
+    let it: NetlinkMessageIter = NetlinkMessageIter.new(b18)
+    let r5: Result<Option<NetlinkMessageView>, NetlinkError> = try it.next()
+    assert r5 is .Err(.Truncated { needed: 20u64, available: 18u64 })
+}
+
+test "error_and_done_payload_validation_rejections" {
+    // ErrorMessageView < 4B
+    let re1: Result<ErrorMessageView, NetlinkError> = try ErrorMessageView.parse([0u8; 3], 0u16)
+    assert re1 is .Err(.InvalidErrorLength { available: 3u64 })
+
+    // ErrorMessageView with NLM_F_ACK_TLVS but < 16B embedded header
+    let re2: Result<ErrorMessageView, NetlinkError> = try ErrorMessageView.parse([0u8; 12], NLM_F_ACK_TLVS)
+    assert re2 is .Err(.InvalidEmbeddedHeader { .. })
+
+    // ErrorMessageView with NLM_F_ACK_TLVS and embedded_len < 16
+    let bad_emb: [u8; 20] = [0u8; 20]
+    std.bytes.store_u32_le_slice(mut bad_emb, 4u64, 8u32)
+    let re3: Result<ErrorMessageView, NetlinkError> = try ErrorMessageView.parse(bad_emb, NLM_F_ACK_TLVS)
+    assert re3 is .Err(.InvalidEmbeddedHeader { length: 8u32, available: 16u64 })
+
+    // ErrorMessageView with NLM_F_ACK_TLVS and truncated NLMSG_ALIGN padding (orig_len=17, rest=18)
+    let bad_pad: [u8; 22] = [0u8; 22]
+    std.bytes.store_u32_le_slice(mut bad_pad, 4u64, 17u32)
+    let re4: Result<ErrorMessageView, NetlinkError> = try ErrorMessageView.parse(bad_pad, NLM_F_ACK_TLVS)
+    assert re4 is .Err(.InvalidEmbeddedHeader { length: 17u32, available: 18u64 })
+
+    // DoneMessageView with 1, 2, or 3 bytes fails InvalidDoneLength
+    let rd1: Result<DoneMessageView, NetlinkError> = try DoneMessageView.parse([0u8; 1])
+    assert rd1 is .Err(.InvalidDoneLength { available: 1u64 })
+    let rd3: Result<DoneMessageView, NetlinkError> = try DoneMessageView.parse([0u8; 3])
+    assert rd3 is .Err(.InvalidDoneLength { available: 3u64 })
+}
+
+test "alignment_and_checked_arithmetic_boundaries" {
+    assert nlmsg_align(0u64) == 0u64
+    assert nlmsg_align(1u64) == 4u64
+    assert nlmsg_align(2u64) == 4u64
+    assert nlmsg_align(3u64) == 4u64
+    assert nlmsg_align(4u64) == 4u64
+    assert nlmsg_align(16u64) == 16u64
+    assert nlmsg_align(17u64) == 20u64
+    assert nla_align(5u64) == 8u64
+    assert nla_pad_len(4u64) == 0u64
+    assert nla_pad_len(5u64) == 3u64
+    assert nla_pad_len(6u64) == 2u64
+    assert nla_pad_len(7u64) == 1u64
+
+    // Overflow checks near u64.MAX
+    assert nlmsg_align(std.u64.MAX) == 0xFFFF_FFFF_FFFF_FFFCu64
+    let ov1: Result<u64, NetlinkError> = try nlmsg_align_checked(std.u64.MAX)
+    assert ov1 is .Err(.IntegerOverflow)
+    let ov2: Result<u64, NetlinkError> = try checked_add_u64(std.u64.MAX, 1u64)
+    assert ov2 is .Err(.IntegerOverflow)
+}

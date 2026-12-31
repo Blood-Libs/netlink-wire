@@ -1,0 +1,467 @@
+/// Zero-allocation (`@budget(max_heap_allocs: 0)`) proofs, `std.Tape` property
+/// round-trip suites, and zero-trap fuzz tests for `netlink_wire`.
+namespace netlink_wire
+
+// ---------------------------------------------------------------------------
+// `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn walk_nlas_recursive(buf: [u8], depth: u64) -> u64 fails { NetlinkError } {
+    if depth > 8u64 {
+        return 0u64
+    }
+    let it: NlaIter = NlaIter.new(buf)
+    let acc: u64 = 0u64
+    loop {
+        let .Some(nla) = it.next()? else { break }
+        acc = acc + nla.kind().to_u64() + nla.value.len()
+        if nla.is_nested() {
+            acc = acc + walk_nlas_recursive(nla.value, depth + 1u64)?
+        } else if nla.is_net_byteorder() && nla.value.len() == 4u64 {
+            acc = acc + nla.as_u32_be()?.to_u64()
+        } else if nla.value.len() == 4u64 {
+            acc = acc + nla.as_u32()?.to_u64()
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_full_stream_kernel(stream: [u8]) -> u64 fails { NetlinkError } {
+    let it: NetlinkMessageIter = NetlinkMessageIter.new(stream)
+    let acc: u64 = 0u64
+    let count: u64 = 0u64
+    loop {
+        let .Some(msg) = it.next()? else { break }
+        acc = acc + msg.header.length.to_u64() + msg.header.sequence_number.to_u64()
+        match msg.as_payload()? {
+            .Noop => acc = acc + 1u64,
+            .Overrun(ov) => acc = acc + ov.data.len(),
+            .Error(err) => {
+                acc = acc + err.errno().to_u64() + err.orig_header.len()
+                if err.ext_ack_msg()? is .Some(m) {
+                    acc = acc + m.len()
+                }
+                if err.ext_ack_offset()? is .Some(o) {
+                    acc = acc + o.to_u64()
+                }
+                acc = acc + walk_nlas_recursive(err.ext_ack_nlas, 0u64)?
+            },
+            .Done(done) => {
+                acc = acc + done.code.to_u64() + done.extended_ack.len()
+                if done.ext_ack_msg()? is .Some(m) {
+                    acc = acc + m.len()
+                }
+                acc = acc + walk_nlas_recursive(done.extended_ack, 0u64)?
+            },
+            .Inner(payload) => {
+                let mt: u16 = msg.header.message_type
+                if mt == RTM_NEWLINK {
+                    let v: IfInfoMessageView = IfInfoMessageView.parse(payload)?
+                    acc = acc + v.header.index.to_u64() + walk_nlas_recursive(v.nlas, 0u64)?
+                } else if mt == RTM_NEWADDR {
+                    let v: IfAddrMessageView = IfAddrMessageView.parse(payload)?
+                    acc = acc + v.header.index.to_u64() + walk_nlas_recursive(v.nlas, 0u64)?
+                } else if mt == RTM_NEWROUTE {
+                    let v: RouteMessageView = RouteMessageView.parse(payload)?
+                    acc = acc + v.header.table.to_u64() + walk_nlas_recursive(v.nlas, 0u64)?
+                } else if mt == RTM_NEWNEIGH {
+                    let v: NeighbourMessageView = NeighbourMessageView.parse(payload)?
+                    acc = acc + v.header.ifindex.to_u64() + walk_nlas_recursive(v.nlas, 0u64)?
+                } else {
+                    let v: GenlMessageView = GenlMessageView.parse(payload)?
+                    acc = acc + v.header.cmd.to_u64() + walk_nlas_recursive(v.nlas, 0u64)?
+                }
+            },
+        }
+        count += 1u64
+    }
+    assert count == 9u64
+    acc
+}
+
+test "zero_alloc_proof_stream_3_level_nested_nlas_control_and_subsystems" {
+    let mw: NetlinkWriter = NetlinkWriter.new()
+
+    // 1. RTM_NEWLINK with 3-level nested NLAs + NLA_F_NET_BYTEORDER + C-string + MAC
+    mw.begin_rtnetlink(
+        RTM_NEWLINK,
+        NLM_F_MULTI,
+        1u32,
+        100u32,
+        .IfInfo(IfInfoHeader.new(AF_UNSPEC, 1u16, 2i32, IFF_UP | IFF_RUNNING, 0u32)),
+    )?
+    mw.write_nla_str(IFLA_IFNAME, "eth0")?
+    mw.write_nla_u32(IFLA_MTU, 1500u32)
+    mw.write_nla_mac(IFLA_ADDRESS, MacAddr.new(0x02u8, 0x42u8, 0xACu8, 0x11u8, 0x00u8, 0x02u8))
+    mw.begin_nested(IFLA_LINKINFO)?
+        mw.write_nla_str(1u16, "vxlan")?
+        mw.begin_nested(2u16)?
+            mw.write_nla_u32(1u16, 42u32)
+            mw.begin_nested(3u16)?
+                mw.write_nla_u32_be(1u16, 4789u32)
+                mw.write_nla_ipv4(2u16, Ipv4Addr.new(10u8, 0u8, 0u8, 1u8))
+            mw.end_nested()?
+        mw.end_nested()?
+    mw.end_nested()?
+    mw.end_message()?
+
+    // 2. RTM_NEWADDR
+    mw.begin_rtnetlink(
+        RTM_NEWADDR,
+        NLM_F_MULTI,
+        2u32,
+        100u32,
+        .IfAddr(IfAddrHeader.new(AF_INET6, 64u8, 0u8, RT_SCOPE_UNIVERSE, 2u32)),
+    )?
+    mw.write_nla_ipv6(IFA_ADDRESS, Ipv6Addr.from_octets([
+        0xfeu8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+    ]))
+    mw.end_message()?
+
+    // 3. RTM_NEWROUTE
+    mw.begin_rtnetlink(
+        RTM_NEWROUTE,
+        NLM_F_MULTI,
+        3u32,
+        100u32,
+        .Route(RouteHeader.new(AF_INET, 24u8, 0u8, 0u8, RT_TABLE_MAIN, 2u8, RT_SCOPE_UNIVERSE, RTN_UNICAST, 0u32)),
+    )?
+    mw.write_nla_ipv4(RTA_DST, Ipv4Addr.new(192u8, 168u8, 10u8, 0u8))
+    mw.write_nla_u32(RTA_OIF, 2u32)
+    mw.end_message()?
+
+    // 4. RTM_NEWNEIGH
+    mw.begin_rtnetlink(
+        RTM_NEWNEIGH,
+        NLM_F_MULTI,
+        4u32,
+        100u32,
+        .Neighbour(NeighbourHeader.new(AF_INET, 2i32, NUD_REACHABLE, 0u8, RTN_UNICAST)),
+    )?
+    mw.write_nla_ipv4(NDA_DST, Ipv4Addr.new(192u8, 168u8, 10u8, 1u8))
+    mw.end_message()?
+
+    // 5. Generic Netlink (family 34)
+    mw.begin_genl(34u16, NLM_F_MULTI, 5u32, 100u32, GenlHeader.new(CTRL_CMD_NEWFAMILY, 1u8))?
+    mw.write_nla_u16(CTRL_ATTR_FAMILY_ID, 34u16)
+    mw.write_nla_str(CTRL_ATTR_FAMILY_NAME, "nl80211")?
+    mw.end_message()?
+
+    // 6. NLMSG_ERROR with NLM_F_CAPPED | NLM_F_ACK_TLVS
+    let orig: [u8; 16] = [0u8; 16]
+    NetlinkHeader.from_wire(32u32, RTM_NEWROUTE, NLM_F_REQUEST, 6u32, 100u32).write_into(mut orig)?
+    let ext_w: NlaWriter = NlaWriter.new()
+    ext_w.write_str(NLMSGERR_ATTR_MSG, "zero alloc ext ack")?
+    ext_w.write_u32(NLMSGERR_ATTR_OFFS, 28u32)
+    let ext_b: Vec<u8> = ext_w.finish()?
+    mw.write_error(NLM_F_CAPPED, 6u32, 100u32, -22i32, orig, ext_b.view_of())?
+
+    // 7. NLMSG_DONE with ext ack
+    mw.write_done(0u16, 7u32, 100u32, .Some(0i32), ext_b.view_of())?
+
+    // 8. NLMSG_NOOP
+    mw.write_noop(0u16, 8u32, 100u32)?
+
+    // 9. NLMSG_OVERRUN
+    mw.write_overrun(0u16, 9u32, 100u32, [1u8, 2u8, 3u8, 4u8, 5u8])?
+
+    let stream: Vec<u8> = mw.finish()?
+
+    // Executes under `@budget(max_heap_allocs: 0)` — traps immediately on ANY heap allocation!
+    let checksum: u64 = zero_alloc_full_stream_kernel(stream.view_of())?
+    assert checksum > 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_slice_encode_and_decode() -> u64 fails { NetlinkError } {
+    let buf: [u8; 512] = [0u8; 512]
+    let w: SliceNetlinkWriter = SliceNetlinkWriter.new()
+
+    // Message 1: RTM_NEWLINK with nested NLAs encoded directly on stack
+    w.begin_message(mut buf, RTM_NEWLINK, NLM_F_MULTI, 10u32, 20u32)?
+    let ifi_bytes: [u8; 16] = [0u8; 16]
+    IfInfoHeader.new(AF_UNSPEC, 1u16, 7i32, IFF_UP, 0u32).write_into(mut ifi_bytes)?
+    w.write_bytes(mut buf, ifi_bytes)?
+    w.write_nla_cstr(mut buf, IFLA_IFNAME, "wg0")?
+    w.write_nla_u32(mut buf, IFLA_MTU, 1420u32)?
+    w.begin_nested(mut buf, IFLA_LINKINFO)?
+        w.write_nla_cstr(mut buf, 1u16, "wireguard")?
+        w.write_nla_u32(mut buf, 2u16, 51820u32)?
+    w.end_nested(mut buf)?
+    w.end_message(mut buf)?
+
+    // Message 2: NLMSG_DONE
+    w.write_done(mut buf, 0u16, 10u32, 20u32, .Some(0i32), [])?
+
+    let total_len: u64 = w.written_len()
+    let it: NetlinkMessageIter = NetlinkMessageIter.new(buf[0u64..total_len])
+    let .Some(m1) = it.next()? else { fail .InvalidInput }
+    let v1: IfInfoMessageView = IfInfoMessageView.parse(m1.payload)?
+    assert v1.header.index == 7i32
+    let .Some(n_name) = find_nla(v1.nlas, IFLA_IFNAME)? else { fail .InvalidInput }
+    assert slice_eq(n_name.as_cstr()?, "wg0")
+    let .Some(n_mtu) = find_nla(v1.nlas, IFLA_MTU)? else { fail .InvalidInput }
+    assert n_mtu.as_u32()? == 1420u32
+
+    let .Some(m2) = it.next()? else { fail .InvalidInput }
+    let done: DoneMessageView = m2.as_done()?
+    assert done.code == 0i32
+    assert it.next()? is .None
+    total_len
+}
+
+test "zero_alloc_proof_slice_writer_encode_and_parse_roundtrip" {
+    let n: u64 = zero_alloc_slice_encode_and_decode()?
+    assert n > 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_error_paths_check() {
+    let r1: Result<NetlinkMessageView, NetlinkError> = try NetlinkMessageView.parse([0u8; 4])
+    assert r1 is .Err(.Truncated { .. })
+    let r2: Result<NlaView, NetlinkError> = try NlaView.parse([0x02u8, 0u8, 1u8, 0u8])
+    assert r2 is .Err(.InvalidNlaLength { .. })
+    let r3: Result<ErrorMessageView, NetlinkError> = try ErrorMessageView.parse([0u8; 2], NLM_F_ACK_TLVS)
+    assert r3 is .Err(.InvalidErrorLength { .. })
+    let r4: Result<DoneMessageView, NetlinkError> = try DoneMessageView.parse([0u8; 2])
+    assert r4 is .Err(.InvalidDoneLength { .. })
+    let r5: Result<[u8], NetlinkError> = try parse_cstr([0xFFu8, 0x00u8])
+    assert r5 is .Err(.InvalidUtf8 { .. })
+}
+
+test "zero_alloc_proof_error_paths" {
+    zero_alloc_error_paths_check()
+}
+
+// ---------------------------------------------------------------------------
+// `std.Tape` Property & Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+priv fn tape_u8(mut t: std.Tape) -> u8 {
+    t.pick(256u64).to_u8()
+}
+
+priv fn tape_u16(mut t: std.Tape) -> u16 {
+    (tape_u8(mut t).to_u16() << 8u16) | tape_u8(mut t).to_u16()
+}
+
+priv fn tape_u32(mut t: std.Tape) -> u32 {
+    (tape_u16(mut t).to_u32() << 16u32) | tape_u16(mut t).to_u32()
+}
+
+priv fn tape_u64(mut t: std.Tape) -> u64 {
+    (tape_u32(mut t).to_u64() << 32u64) | tape_u32(mut t).to_u64()
+}
+
+test "property_tape_nla_nested_and_typed_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let w: NlaWriter = NlaWriter.new()
+    let k1: u16 = (1u64 + t.pick(500u64)).to_u16()
+    let v_u8: u8 = tape_u8(mut t)
+    let v_u16: u16 = tape_u16(mut t)
+    let v_u32: u32 = tape_u32(mut t)
+    let v_u32_be: u32 = tape_u32(mut t)
+    let v_u64: u64 = tape_u64(mut t)
+    let ip4: Ipv4Addr = Ipv4Addr.new(tape_u8(mut t), tape_u8(mut t), tape_u8(mut t), tape_u8(mut t))
+    let mac: MacAddr = MacAddr.new(
+        tape_u8(mut t), tape_u8(mut t), tape_u8(mut t),
+        tape_u8(mut t), tape_u8(mut t), tape_u8(mut t),
+    )
+
+    let raw_len: u64 = t.pick(23u64)
+    let raw_bytes: Vec<u8> = Vec.with_capacity<u8>(raw_len)
+    let i: u64 = 0u64
+    while i < raw_len {
+        raw_bytes.push(tape_u8(mut t))
+        i += 1u64
+    }
+
+    w.write_u8(k1, v_u8)
+    w.write_u16(k1 + 1u16, v_u16)
+    w.begin_nested(k1 + 2u16)?
+        w.write_u32(10u16, v_u32)
+        w.write_u32_be(11u16, v_u32_be)
+        w.begin_nested(12u16)?
+            w.write_u64(20u16, v_u64)
+            w.write_ipv4(21u16, ip4)
+            w.write_mac(22u16, mac)
+            w.write_attr(23u16, raw_bytes.view_of())?
+        w.end_nested()?
+    w.end_nested()?
+
+    let wire: Vec<u8> = w.finish()?
+    let it: NlaIter = NlaIter.new_validated(wire.view_of())?
+    let .Some(a1) = it.next()? else { assert false; return }
+    assert a1.kind() == k1 && a1.as_u8()? == v_u8
+    let .Some(a2) = it.next()? else { assert false; return }
+    assert a2.kind() == k1 + 1u16 && a2.as_u16()? == v_u16
+    let .Some(a3) = it.next()? else { assert false; return }
+    assert a3.is_nested() && a3.kind() == k1 + 2u16
+
+    let sub1: NlaIter = a3.nested_iter_validated()?
+    let .Some(b1) = sub1.next()? else { assert false; return }
+    assert b1.as_u32()? == v_u32
+    let .Some(b2) = sub1.next()? else { assert false; return }
+    assert b2.is_net_byteorder() && b2.as_u32_be()? == v_u32_be
+    let .Some(b3) = sub1.next()? else { assert false; return }
+    assert b3.is_nested()
+
+    let sub2: NlaIter = b3.nested_iter_validated()?
+    let .Some(c1) = sub2.next()? else { assert false; return }
+    assert c1.as_u64()? == v_u64
+    let .Some(c2) = sub2.next()? else { assert false; return }
+    assert c2.as_ipv4()? == ip4
+    let .Some(c3) = sub2.next()? else { assert false; return }
+    assert c3.as_mac()? == mac
+    let .Some(c4) = sub2.next()? else { assert false; return }
+    assert slice_eq(c4.value, raw_bytes.view_of())
+    assert sub2.next()? is .None
+    assert sub1.next()? is .None
+    assert it.next()? is .None
+}
+
+test "property_tape_multi_message_stream_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let mw: NetlinkWriter = NetlinkWriter.new()
+    let seq_base: u32 = tape_u32(mut t) & 0x00FF_FFFFu32
+    let port: u32 = tape_u32(mut t)
+    let n_msgs: u64 = 1u64 + t.pick(6u64)
+
+    let i: u64 = 0u64
+    while i < n_msgs {
+        let mode: u64 = t.pick(5u64)
+        let seq: u32 = seq_base + i.to_u32()
+        if mode == 0u64 {
+            mw.write_noop(0u16, seq, port)?
+        } else if mode == 1u64 {
+            let ov_len: u64 = t.pick(13u64)
+            let ov: Vec<u8> = Vec.with_capacity<u8>(ov_len)
+            let j: u64 = 0u64
+            while j < ov_len {
+                ov.push(tape_u8(mut t))
+                j += 1u64
+            }
+            mw.write_overrun(0u16, seq, port, ov.view_of())?
+        } else if mode == 2u64 {
+            let orig: [u8; 16] = [0u8; 16]
+            NetlinkHeader.from_wire(16u32, RTM_GETLINK, NLM_F_REQUEST, seq, port).write_into(mut orig)?
+            let err_code: i32 = if t.pick(2u64) == 0u64 { 0i32 } else { -(1u64 + t.pick(30u64)).to_i32() }
+            mw.write_error(0u16, seq, port, err_code, orig, [])?
+        } else if mode == 3u64 {
+            let cmd: u8 = tape_u8(mut t)
+            let ver: u8 = tape_u8(mut t)
+            mw.begin_genl(34u16, NLM_F_MULTI, seq, port, GenlHeader.new(cmd, ver))?
+            mw.write_nla_u32(1u16, tape_u32(mut t))
+            mw.end_message()?
+        } else {
+            let idx: i32 = (1u64 + t.pick(1000u64)).to_i32()
+            mw.begin_rtnetlink(RTM_NEWLINK, NLM_F_MULTI, seq, port, .IfInfo(IfInfoHeader.new(AF_UNSPEC, 1u16, idx, IFF_UP, 0u32)))?
+            mw.write_nla_u32(IFLA_MTU, 1280u32 + t.pick(8000u64).to_u32())
+            mw.end_message()?
+        }
+        i += 1u64
+    }
+    mw.write_done(0u16, seq_base + n_msgs.to_u32(), port, .Some(0i32), [])?
+
+    let wire: Vec<u8> = mw.finish()?
+    let it: NetlinkMessageIter = NetlinkMessageIter.new(wire.view_of())
+    let seen: u64 = 0u64
+    loop {
+        let .Some(m) = it.next()? else { break }
+        assert m.header.sequence_number == seq_base + seen.to_u32()
+        assert m.header.port_number == port
+        let _ = m.as_payload()?
+        seen += 1u64
+    }
+    assert seen == n_msgs + 1u64
+}
+
+test "fuzz_tape_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(96u64)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        buf.push(tape_u8(mut t))
+        i += 1u64
+    }
+    let slice: [u8] = buf.view_of()
+
+    // Feed arbitrary bytes into every entry point — must never trap.
+    let it: NetlinkMessageIter = NetlinkMessageIter.new(slice)
+    let steps: u64 = 0u64
+    while steps < 32u64 {
+        let res: Result<Option<NetlinkMessageView>, NetlinkError> = try it.next()
+        match res {
+            .Ok(.Some(msg)) => {
+                let _ = try msg.as_payload()
+                let _ = try GenlMessageView.parse(msg.payload)
+                let _ = try IfInfoMessageView.parse(msg.payload)
+                let _ = try IfAddrMessageView.parse(msg.payload)
+                let _ = try RouteMessageView.parse(msg.payload)
+                let _ = try NeighbourMessageView.parse(msg.payload)
+            },
+            .Ok(.None) => break,
+            .Err(_) => break,
+        }
+        steps += 1u64
+    }
+
+    let _ = try NlaIter.new_validated(slice)
+    let _ = try ErrorMessageView.parse(slice, 0u16)
+    let _ = try ErrorMessageView.parse(slice, NLM_F_ACK_TLVS)
+    let _ = try ErrorMessageView.parse(slice, NLM_F_ACK_TLVS | NLM_F_CAPPED)
+    let _ = try DoneMessageView.parse(slice)
+    let _ = try parse_cstr(slice)
+    let _ = try parse_ip(slice)
+    let _ = try parse_mac(slice)
+    assert it.position() <= slice.len()
+}
+
+test "fuzz_tape_mutated_valid_stream_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let mw: NetlinkWriter = NetlinkWriter.new()
+    mw.begin_rtnetlink(RTM_NEWLINK, NLM_F_MULTI, 1u32, 2u32, .IfInfo(IfInfoHeader.new(AF_UNSPEC, 1u16, 1i32, IFF_UP, 0u32)))?
+    mw.write_nla_str(IFLA_IFNAME, "eth0")?
+    mw.begin_nested(IFLA_LINKINFO)?
+        mw.write_nla_u32_be(1u16, 1234u32)
+    mw.end_nested()?
+    mw.end_message()?
+    let orig: [u8; 16] = [0u8; 16]
+    NetlinkHeader.from_wire(16u32, RTM_GETLINK, NLM_F_REQUEST, 2u32, 2u32).write_into(mut orig)?
+    let ext: NlaWriter = NlaWriter.new()
+    ext.write_str(NLMSGERR_ATTR_MSG, "bad")?
+    let ext_b: Vec<u8> = ext.finish()?
+    mw.write_error(NLM_F_CAPPED, 2u32, 2u32, -22i32, orig, ext_b.view_of())?
+    mw.write_done(0u16, 3u32, 2u32, .Some(0i32), [])?
+
+    let wire: Vec<u8> = mw.finish()?
+    let n: u64 = wire.len()
+    let mut_flips: u64 = 1u64 + t.pick(5u64)
+    let f: u64 = 0u64
+    while f < mut_flips {
+        let pos: u64 = t.pick(n)
+        let b: u8 = wire[pos] ^ (1u8 << t.pick(8u64).to_u8())
+        std.bytes.set_byte(mut wire, pos, b)
+        f += 1u64
+    }
+    let cut: u64 = t.pick(n + 1u64)
+    let mutated: [u8] = wire.view_of()[0u64..cut]
+
+    let it: NetlinkMessageIter = NetlinkMessageIter.new(mutated)
+    loop {
+        let r: Result<Option<NetlinkMessageView>, NetlinkError> = try it.next()
+        match r {
+            .Ok(.Some(m)) => {
+                let _ = try m.as_payload()
+                let _ = try walk_nlas_recursive(m.payload, 0u64)
+            },
+            .Ok(.None) => break,
+            .Err(_) => break,
+        }
+    }
+}

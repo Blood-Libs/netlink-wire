@@ -1,0 +1,574 @@
+/// Zero-allocation Netlink Attribute (NLA / `struct nlattr`) view, iterator,
+/// recursive nested traversal, and typed value decoders (`u8`..`u64`, `i8`..`i64`,
+/// big-endian network-byte-order integers, NUL-terminated C strings, UTF-8 strings,
+/// IPv4, IPv6, and 6-byte Ethernet MAC addresses).
+namespace netlink_wire
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Network Address Value Types
+// ---------------------------------------------------------------------------
+
+/// 4-byte IPv4 address in network byte order.
+@derive(Copy, Eq, Show)
+pub struct Ipv4Addr {
+    pub octets: [u8; 4]
+}
+
+@inline(always)
+pub fn Ipv4Addr.new(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+    Ipv4Addr { octets: [a, b, c, d] }
+}
+
+@inline(always)
+pub fn Ipv4Addr.to_u32_be(addr: Ipv4Addr) -> u32 {
+    (addr.octets[0].to_u32() << 24u32)
+        | (addr.octets[1].to_u32() << 16u32)
+        | (addr.octets[2].to_u32() << 8u32)
+        | addr.octets[3].to_u32()
+}
+
+/// 16-byte IPv6 address in network byte order.
+@derive(Copy, Eq, Show)
+pub struct Ipv6Addr {
+    pub octets: [u8; 16]
+}
+
+@inline(always)
+pub fn Ipv6Addr.from_octets(octets: [u8; 16]) -> Ipv6Addr {
+    Ipv6Addr { octets }
+}
+
+/// Either an IPv4 or IPv6 address parsed from a 4-byte or 16-byte NLA value.
+@derive(Copy, Eq, Show)
+pub enum IpAddr {
+    V4(Ipv4Addr)
+    V6(Ipv6Addr)
+}
+
+/// 6-byte IEEE 802 / Ethernet MAC address.
+@derive(Copy, Eq, Show)
+pub struct MacAddr {
+    pub octets: [u8; 6]
+}
+
+@inline(always)
+pub fn MacAddr.new(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8) -> MacAddr {
+    MacAddr { octets: [a, b, c, d, e, f] }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc NLA View & Iterator
+// ---------------------------------------------------------------------------
+
+/// Zero-copy, validated view of a single Netlink Attribute (`struct nlattr`).
+///
+/// On the wire, an attribute consists of:
+/// - `raw_len: u16` (`nla_len`, little-endian host order): `4 + value.len()`, excluding trailing padding.
+/// - `nla_type_raw: u16` (`nla_type`, little-endian host order): `kind | NLA_F_NESTED? | NLA_F_NET_BYTEORDER?`.
+/// - `value: [u8]`: `raw_len - 4` payload bytes, followed by `0..=3` alignment pad bytes.
+@derive(Copy, Eq)
+pub struct NlaView {
+    /// Wire `nla_len` field (includes the 4-byte header, excludes 4B alignment padding).
+    pub raw_len: u16
+    /// Raw wire `nla_type` word including `NLA_F_NESTED` (`0x8000`) and `NLA_F_NET_BYTEORDER` (`0x4000`).
+    pub nla_type_raw: u16
+    /// Zero-copy slice of the attribute value bytes (`raw_len - 4` bytes).
+    pub value: [u8]
+}
+
+/// Parse and validate a single `NlaView` from the start of `buf`.
+///
+/// Trailing alignment padding beyond `raw_len` is tolerated in `buf`.
+@inline(always)
+pub fn NlaView.parse(buf: [u8]) -> NlaView from { buf } fails { NetlinkError } {
+    let n: u64 = buf.len()
+    if n < NLA_HEADER_LEN {
+        fail .Truncated { needed: NLA_HEADER_LEN, available: n }
+    }
+    let raw_len: u16 = std.bytes.load_u16_le(buf, 0u64)
+    let nla_type_raw: u16 = std.bytes.load_u16_le(buf, 2u64)
+    let len_u64: u64 = raw_len.to_u64()
+    if len_u64 < NLA_HEADER_LEN || len_u64 > n {
+        fail .InvalidNlaLength { length: raw_len, available: n }
+    }
+    let value: [u8] = buf[NLA_HEADER_LEN..len_u64]
+    NlaView { raw_len, nla_type_raw, value }
+}
+
+/// Bare 14-bit attribute type with `NLA_F_NESTED` and `NLA_F_NET_BYTEORDER` masked off (`& 0x3FFF`).
+@inline(always)
+pub fn NlaView.kind(v: NlaView) -> u16 {
+    v.nla_type_raw & NLA_TYPE_MASK
+}
+
+/// Raw 16-bit wire `nla_type` word including flag bits.
+@inline(always)
+pub fn NlaView.kind_raw(v: NlaView) -> u16 {
+    v.nla_type_raw
+}
+
+/// True when `NLA_F_NESTED` (`0x8000`) is set on this attribute.
+@inline(always)
+pub fn NlaView.is_nested(v: NlaView) -> bool {
+    (v.nla_type_raw & NLA_F_NESTED) != 0u16
+}
+
+/// True when `NLA_F_NET_BYTEORDER` (`0x4000`) is set on this attribute.
+@inline(always)
+pub fn NlaView.is_net_byteorder(v: NlaView) -> bool {
+    (v.nla_type_raw & NLA_F_NET_BYTEORDER) != 0u16
+}
+
+/// Byte length of the attribute payload (`raw_len - 4`).
+@inline(always)
+pub fn NlaView.value_len(v: NlaView) -> u64 {
+    v.value.len()
+}
+
+/// Aligned wire footprint of this attribute (`NLA_ALIGN(raw_len)`), including padding.
+@inline(always)
+pub fn NlaView.aligned_len(v: NlaView) -> u64 {
+    nla_align(v.raw_len.to_u64())
+}
+
+/// Return a zero-allocation iterator over child attributes contained in `v.value`.
+///
+/// Does not require `NLA_F_NESTED` to be set because some Linux subsystems omit the flag
+/// on known container attributes; callers may check `v.is_nested()` explicitly.
+@inline(always)
+pub fn NlaView.nested_iter(v: NlaView) -> NlaIter from { v } {
+    NlaIter.new(v.value)
+}
+
+/// Validate all child attribute boundaries upfront and return a zero-alloc `NlaIter`
+/// (matching `netlink-packet-core 1.0.0`'s `NlaBuffer::nlas()`).
+@inline(always)
+pub fn NlaView.nested_iter_validated(v: NlaView) -> NlaIter from { v } fails { NetlinkError } {
+    NlaIter.new_validated(v.value)?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Typed Value Readers (Standalone & NlaView Methods)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn parse_u8(payload: [u8]) -> u8 fails { NetlinkError } {
+    if payload.len() != 1u64 {
+        fail .InvalidValueLength { expected: 1u64, actual: payload.len() }
+    }
+    payload[0u64]
+}
+
+@inline(always)
+pub fn parse_i8(payload: [u8]) -> i8 fails { NetlinkError } {
+    if payload.len() != 1u64 {
+        fail .InvalidValueLength { expected: 1u64, actual: payload.len() }
+    }
+    payload[0u64].to_i8()
+}
+
+@inline(always)
+pub fn parse_u16(payload: [u8]) -> u16 fails { NetlinkError } {
+    if payload.len() != 2u64 {
+        fail .InvalidValueLength { expected: 2u64, actual: payload.len() }
+    }
+    std.bytes.load_u16_le(payload, 0u64)
+}
+
+@inline(always)
+pub fn parse_u16_be(payload: [u8]) -> u16 fails { NetlinkError } {
+    if payload.len() != 2u64 {
+        fail .InvalidValueLength { expected: 2u64, actual: payload.len() }
+    }
+    std.bytes.load_u16_be(payload, 0u64)
+}
+
+@inline(always)
+pub fn parse_i16(payload: [u8]) -> i16 fails { NetlinkError } {
+    if payload.len() != 2u64 {
+        fail .InvalidValueLength { expected: 2u64, actual: payload.len() }
+    }
+    std.bytes.load_i16_le(payload, 0u64)
+}
+
+@inline(always)
+pub fn parse_u32(payload: [u8]) -> u32 fails { NetlinkError } {
+    if payload.len() != 4u64 {
+        fail .InvalidValueLength { expected: 4u64, actual: payload.len() }
+    }
+    std.bytes.load_u32_le(payload, 0u64)
+}
+
+@inline(always)
+pub fn parse_u32_be(payload: [u8]) -> u32 fails { NetlinkError } {
+    if payload.len() != 4u64 {
+        fail .InvalidValueLength { expected: 4u64, actual: payload.len() }
+    }
+    std.bytes.load_u32_be(payload, 0u64)
+}
+
+@inline(always)
+pub fn parse_i32(payload: [u8]) -> i32 fails { NetlinkError } {
+    if payload.len() != 4u64 {
+        fail .InvalidValueLength { expected: 4u64, actual: payload.len() }
+    }
+    std.bytes.load_i32_le(payload, 0u64)
+}
+
+@inline(always)
+pub fn parse_u64(payload: [u8]) -> u64 fails { NetlinkError } {
+    if payload.len() != 8u64 {
+        fail .InvalidValueLength { expected: 8u64, actual: payload.len() }
+    }
+    std.bytes.load_u64_le(payload, 0u64)
+}
+
+@inline(always)
+pub fn parse_u64_be(payload: [u8]) -> u64 fails { NetlinkError } {
+    if payload.len() != 8u64 {
+        fail .InvalidValueLength { expected: 8u64, actual: payload.len() }
+    }
+    std.bytes.load_u64_be(payload, 0u64)
+}
+
+@inline(always)
+pub fn parse_i64(payload: [u8]) -> i64 fails { NetlinkError } {
+    if payload.len() != 8u64 {
+        fail .InvalidValueLength { expected: 8u64, actual: payload.len() }
+    }
+    std.bytes.load_i64_le(payload, 0u64)
+}
+
+/// Zero-alloc slice of bytes before the first NUL byte (`0x00`), without UTF-8 validation.
+@inline(always)
+pub fn parse_cstr_raw(payload: [u8]) -> [u8] from { payload } {
+    let i: u64 = 0u64
+    let n: u64 = payload.len()
+    while i < n && payload[i] != 0u8 {
+        i += 1u64
+    }
+    payload[0u64..i]
+}
+
+/// Zero-alloc UTF-8 validated slice up to the first NUL byte (`0x00`).
+///
+/// Discards bytes from the first NUL onward and tolerates a missing trailing NUL,
+/// matching `netlink-packet-core`'s `parse_string` (and Linux `iproute2` behavior).
+@inline(always)
+pub fn parse_cstr(payload: [u8]) -> [u8] from { payload } fails { NetlinkError } {
+    let raw: [u8] = parse_cstr_raw(payload)
+    std.bytes.validate_utf8(raw) catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at },
+    }
+    raw
+}
+
+/// Strict zero-alloc C-string slice requiring a terminating NUL byte (`0x00`) and valid UTF-8.
+@inline(always)
+pub fn parse_cstr_strict(payload: [u8]) -> [u8] from { payload } fails { NetlinkError } {
+    let i: u64 = 0u64
+    let n: u64 = payload.len()
+    while i < n && payload[i] != 0u8 {
+        i += 1u64
+    }
+    if i >= n {
+        fail .MissingNulTerminator
+    }
+    let raw: [u8] = payload[0u64..i]
+    std.bytes.validate_utf8(raw) catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at },
+    }
+    raw
+}
+
+/// Parse a NUL-terminated (or non-terminated) UTF-8 Netlink string into an owned `str`.
+pub fn parse_str(payload: [u8]) -> str fails { NetlinkError } {
+    let raw: [u8] = parse_cstr_raw(payload)
+    std.bytes.to_str(raw) catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at },
+    }
+}
+
+/// Parse a 4-byte IPv4 address.
+@inline(always)
+pub fn parse_ipv4(payload: [u8]) -> Ipv4Addr fails { NetlinkError } {
+    if payload.len() != 4u64 {
+        fail .InvalidValueLength { expected: 4u64, actual: payload.len() }
+    }
+    Ipv4Addr {
+        octets: [payload[0u64], payload[1u64], payload[2u64], payload[3u64]],
+    }
+}
+
+/// Parse a 16-byte IPv6 address.
+@inline(always)
+pub fn parse_ipv6(payload: [u8]) -> Ipv6Addr fails { NetlinkError } {
+    if payload.len() != 16u64 {
+        fail .InvalidValueLength { expected: 16u64, actual: payload.len() }
+    }
+    Ipv6Addr {
+        octets: [
+            payload[0u64], payload[1u64], payload[2u64], payload[3u64],
+            payload[4u64], payload[5u64], payload[6u64], payload[7u64],
+            payload[8u64], payload[9u64], payload[10u64], payload[11u64],
+            payload[12u64], payload[13u64], payload[14u64], payload[15u64],
+        ],
+    }
+}
+
+/// Parse either a 4-byte IPv4 address or a 16-byte IPv6 address.
+@inline(always)
+pub fn parse_ip(payload: [u8]) -> IpAddr fails { NetlinkError } {
+    if payload.len() == 4u64 {
+        .V4(parse_ipv4(payload)?)
+    } else if payload.len() == 16u64 {
+        .V6(parse_ipv6(payload)?)
+    } else {
+        fail .InvalidValueLength { expected: 4u64, actual: payload.len() }
+    }
+}
+
+/// Parse a 6-byte Ethernet MAC address.
+@inline(always)
+pub fn parse_mac(payload: [u8]) -> MacAddr fails { NetlinkError } {
+    if payload.len() != 6u64 {
+        fail .InvalidValueLength { expected: 6u64, actual: payload.len() }
+    }
+    MacAddr {
+        octets: [
+            payload[0u64], payload[1u64], payload[2u64],
+            payload[3u64], payload[4u64], payload[5u64],
+        ],
+    }
+}
+
+// Typed reader methods directly on NlaView
+
+@inline(always)
+pub fn NlaView.as_u8(v: NlaView) -> u8 fails { NetlinkError } {
+    parse_u8(v.value)?
+}
+
+@inline(always)
+pub fn NlaView.as_i8(v: NlaView) -> i8 fails { NetlinkError } {
+    parse_i8(v.value)?
+}
+
+@inline(always)
+pub fn NlaView.as_u16(v: NlaView) -> u16 fails { NetlinkError } {
+    parse_u16(v.value)?
+}
+
+@inline(always)
+pub fn NlaView.as_u16_be(v: NlaView) -> u16 fails { NetlinkError } {
+    parse_u16_be(v.value)?
+}
+
+@inline(always)
+pub fn NlaView.as_i16(v: NlaView) -> i16 fails { NetlinkError } {
+    parse_i16(v.value)?
+}
+
+@inline(always)
+pub fn NlaView.as_u32(v: NlaView) -> u32 fails { NetlinkError } {
+    parse_u32(v.value)?
+}
+
+@inline(always)
+pub fn NlaView.as_u32_be(v: NlaView) -> u32 fails { NetlinkError } {
+    parse_u32_be(v.value)?
+}
+
+@inline(always)
+pub fn NlaView.as_i32(v: NlaView) -> i32 fails { NetlinkError } {
+    parse_i32(v.value)?
+}
+
+@inline(always)
+pub fn NlaView.as_u64(v: NlaView) -> u64 fails { NetlinkError } {
+    parse_u64(v.value)?
+}
+
+@inline(always)
+pub fn NlaView.as_u64_be(v: NlaView) -> u64 fails { NetlinkError } {
+    parse_u64_be(v.value)?
+}
+
+@inline(always)
+pub fn NlaView.as_i64(v: NlaView) -> i64 fails { NetlinkError } {
+    parse_i64(v.value)?
+}
+
+/// True if this is a zero-length Netlink flag attribute (`NLA_FLAG`).
+@inline(always)
+pub fn NlaView.as_flag(v: NlaView) -> bool {
+    v.value.len() == 0u64
+}
+
+/// Zero-alloc UTF-8 validated slice of a NUL-terminated C string attribute (excluding the NUL).
+@inline(always)
+pub fn NlaView.as_cstr(v: NlaView) -> [u8] from { v } fails { NetlinkError } {
+    parse_cstr(v.value)?
+}
+
+/// Strict zero-alloc UTF-8 validated C string attribute requiring a terminating NUL byte.
+@inline(always)
+pub fn NlaView.as_cstr_strict(v: NlaView) -> [u8] from { v } fails { NetlinkError } {
+    parse_cstr_strict(v.value)?
+}
+
+/// Decode a UTF-8 NUL-terminated string attribute into an owned `str`.
+pub fn NlaView.as_str(v: NlaView) -> str fails { NetlinkError } {
+    parse_str(v.value)?
+}
+
+@inline(always)
+pub fn NlaView.as_ipv4(v: NlaView) -> Ipv4Addr fails { NetlinkError } {
+    parse_ipv4(v.value)?
+}
+
+@inline(always)
+pub fn NlaView.as_ipv6(v: NlaView) -> Ipv6Addr fails { NetlinkError } {
+    parse_ipv6(v.value)?
+}
+
+@inline(always)
+pub fn NlaView.as_ip(v: NlaView) -> IpAddr fails { NetlinkError } {
+    parse_ip(v.value)?
+}
+
+@inline(always)
+pub fn NlaView.as_mac(v: NlaView) -> MacAddr fails { NetlinkError } {
+    parse_mac(v.value)?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc NLA Stream Iterator
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation sequential iterator over 4-byte-aligned Netlink Attributes (`nlattr`).
+@derive(Copy)
+pub struct NlaIter {
+    priv bytes: [u8]
+    priv pos: u64
+}
+
+/// Create a lazy zero-allocation `NlaIter` over `buf`.
+@inline(always)
+pub fn NlaIter.new(buf: [u8]) -> NlaIter from { buf } {
+    NlaIter { bytes: buf, pos: 0u64 }
+}
+
+/// Validate every attribute boundary upfront in 0 heap allocations and return a reset `NlaIter`.
+///
+/// Mirrors `netlink-packet-core 1.0.0`'s `NlasIterator::new`.
+pub fn NlaIter.new_validated(buf: [u8]) -> NlaIter from { buf } fails { NetlinkError } {
+    let check: NlaIter = NlaIter { bytes: buf, pos: 0u64 }
+    loop {
+        let .Some(_) = check.next()? else { break }
+    }
+    NlaIter { bytes: buf, pos: 0u64 }
+}
+
+/// Remaining unparsed bytes in the attribute buffer.
+@inline(always)
+pub fn NlaIter.remaining_bytes(it: NlaIter) -> [u8] from { it } {
+    let n: u64 = it.bytes.len()
+    if it.pos >= n {
+        it.bytes[n..n]
+    } else {
+        it.bytes[it.pos..n]
+    }
+}
+
+/// True when the iterator has reached the end of the buffer.
+@inline(always)
+pub fn NlaIter.is_done(it: NlaIter) -> bool {
+    it.pos >= it.bytes.len()
+}
+
+/// Current byte offset within the attribute buffer.
+@inline(always)
+pub fn NlaIter.position(it: NlaIter) -> u64 {
+    it.pos
+}
+
+/// Advance to the next `NlaView`, validating `raw_len >= 4`, `pos + raw_len <= buf.len()`,
+/// and advancing by `NLA_ALIGN(raw_len)` in 0 heap allocations.
+@inline(always)
+pub fn NlaIter.next(mut it: NlaIter) -> Option<NlaView> from { it } fails { NetlinkError } {
+    let n: u64 = it.bytes.len()
+    if it.pos >= n {
+        return .None
+    }
+    let rem: u64 = n - it.pos
+    if rem < NLA_HEADER_LEN {
+        fail .Truncated { needed: NLA_HEADER_LEN, available: rem }
+    }
+    let raw_len: u16 = std.bytes.load_u16_le(it.bytes, it.pos)
+    let nla_type_raw: u16 = std.bytes.load_u16_le(it.bytes, it.pos + 2u64)
+    let len_u64: u64 = raw_len.to_u64()
+    if len_u64 < NLA_HEADER_LEN || len_u64 > rem {
+        fail .InvalidNlaLength { length: raw_len, available: rem }
+    }
+    let val_start: u64 = it.pos + NLA_HEADER_LEN
+    let val_end: u64 = it.pos + len_u64
+    let value: [u8] = it.bytes[val_start..val_end]
+    let step: u64 = nla_align(len_u64)
+    if step >= rem {
+        it.pos = n
+    } else {
+        it.pos = it.pos + step
+    }
+    .Some(NlaView { raw_len, nla_type_raw, value })
+}
+
+/// Find the first attribute matching bare `kind` (`nla.kind() == kind`) directly in `buf`, without allocating.
+pub fn find_nla(buf: [u8], kind: u16) -> Option<NlaView> from { buf } fails { NetlinkError } {
+    let n: u64 = buf.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let rem: u64 = n - pos
+        if rem < NLA_HEADER_LEN {
+            fail .Truncated { needed: NLA_HEADER_LEN, available: rem }
+        }
+        let raw_len: u16 = std.bytes.load_u16_le(buf, pos)
+        let nla_type_raw: u16 = std.bytes.load_u16_le(buf, pos + 2u64)
+        let len_u64: u64 = raw_len.to_u64()
+        if len_u64 < NLA_HEADER_LEN || len_u64 > rem {
+            fail .InvalidNlaLength { length: raw_len, available: rem }
+        }
+        if (nla_type_raw & NLA_TYPE_MASK) == kind {
+            let value: [u8] = buf[pos + NLA_HEADER_LEN..pos + len_u64]
+            return .Some(NlaView { raw_len, nla_type_raw, value })
+        }
+        let step: u64 = nla_align(len_u64)
+        if step >= rem {
+            pos = n
+        } else {
+            pos = pos + step
+        }
+    }
+    .None
+}
+
+/// Find the first attribute matching bare `kind` (`nla.kind() == kind`) without allocating.
+pub fn NlaIter.find(mut it: NlaIter, kind: u16) -> Option<NlaView> from { it } fails { NetlinkError } {
+    loop {
+        let .Some(nla) = it.next()? else { return .None }
+        if nla.kind() == kind {
+            return .Some(nla)
+        }
+    }
+}
+
+/// Count all remaining attributes in `it` while validating every header, without allocating.
+pub fn NlaIter.count(it: NlaIter) -> u64 fails { NetlinkError } {
+    let cur: NlaIter = it
+    let total: u64 = 0u64
+    loop {
+        let .Some(_) = cur.next()? else { break }
+        total += 1u64
+    }
+    total
+}

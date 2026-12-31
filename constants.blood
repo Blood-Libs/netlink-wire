@@ -1,0 +1,307 @@
+/// RFC 3549 and Linux UAPI (`linux/netlink.h`, `linux/genetlink.h`, `linux/rtnetlink.h`,
+/// `linux/if_addr.h`, `linux/neighbour.h`) wire constants for `netlink_wire`.
+namespace netlink_wire
+
+// ---------------------------------------------------------------------------
+// Core Netlink Framing & Alignment Constants
+// ---------------------------------------------------------------------------
+
+/// Fixed length in bytes of `struct nlmsghdr` (`NetlinkHeader`).
+pub const NETLINK_HEADER_LEN: u64 = 16u64
+
+/// Netlink message alignment boundary (`NLMSG_ALIGNTO = 4`).
+pub const NLMSG_ALIGNTO: u64 = 4u64
+
+/// Fixed length in bytes of `struct nlattr` (`nla_len: u16`, `nla_type: u16`).
+pub const NLA_HEADER_LEN: u64 = 4u64
+
+/// Netlink attribute alignment boundary (`NLA_ALIGNTO = 4`).
+pub const NLA_ALIGNTO: u64 = 4u64
+
+/// Maximum payload value length of a single NLA (`u16.MAX - 4 = 65531` bytes).
+pub const NLA_MAX_VALUE_LEN: u64 = 65531u64
+
+/// Minimum length in bytes of an `NLMSG_ERROR` payload (`error: i32`).
+pub const ERROR_HEADER_LEN: u64 = 4u64
+
+/// Length in bytes of a non-empty `NLMSG_DONE` status code (`code: i32`).
+pub const DONE_HEADER_LEN: u64 = 4u64
+
+// ---------------------------------------------------------------------------
+// Control Message Types (`nlmsghdr.nlmsg_type`)
+// ---------------------------------------------------------------------------
+
+/// Message is ignored (`NLMSG_NOOP = 0x1`).
+pub const NLMSG_NOOP: u16 = 1u16
+
+/// Error / acknowledgement message (`NLMSG_ERROR = 0x2`).
+pub const NLMSG_ERROR: u16 = 2u16
+
+/// End of a multipart dump (`NLMSG_DONE = 0x3`).
+pub const NLMSG_DONE: u16 = 3u16
+
+/// Data lost / buffer overrun (`NLMSG_OVERRUN = 0x4`).
+pub const NLMSG_OVERRUN: u16 = 4u16
+
+/// First message type available for protocol-specific messages (`NLMSG_MIN_TYPE = 0x10`).
+pub const NLMSG_MIN_TYPE: u16 = 16u16
+
+// ---------------------------------------------------------------------------
+// Netlink Header Flags (`nlmsghdr.nlmsg_flags`, `NLM_F_*`)
+// ---------------------------------------------------------------------------
+
+/// Must be set on all request messages (`0x0001`).
+pub const NLM_F_REQUEST: u16 = 0x0001u16
+
+/// Multipart message, terminated by `NLMSG_DONE` (`0x0002`).
+pub const NLM_F_MULTI: u16 = 0x0002u16
+
+/// Alias for `NLM_F_MULTI` matching `netlink-packet-core` (`0x0002`).
+pub const NLM_F_MULTIPART: u16 = 0x0002u16
+
+/// Reply with an acknowledgement on success (`0x0004`).
+pub const NLM_F_ACK: u16 = 0x0004u16
+
+/// Echo this request (`0x0008`).
+pub const NLM_F_ECHO: u16 = 0x0008u16
+
+/// Dump was inconsistent due to sequence change (`0x0010`).
+pub const NLM_F_DUMP_INTR: u16 = 0x0010u16
+
+/// Dump was filtered as requested (`0x0020`).
+pub const NLM_F_DUMP_FILTERED: u16 = 0x0020u16
+
+// Modifiers to GET requests
+/// Specify tree root (`0x0100`).
+pub const NLM_F_ROOT: u16 = 0x0100u16
+
+/// Return all matching entries (`0x0200`).
+pub const NLM_F_MATCH: u16 = 0x0200u16
+
+/// Atomic snapshot of table (`0x0400`).
+pub const NLM_F_ATOMIC: u16 = 0x0400u16
+
+/// Convenience combination `NLM_F_ROOT | NLM_F_MATCH` (`0x0300`).
+pub const NLM_F_DUMP: u16 = 0x0300u16
+
+// Modifiers to NEW requests
+/// Override existing matching object (`0x0100`).
+pub const NLM_F_REPLACE: u16 = 0x0100u16
+
+/// Do not touch if object already exists (`0x0200`).
+pub const NLM_F_EXCL: u16 = 0x0200u16
+
+/// Create object if it does not already exist (`0x0400`).
+pub const NLM_F_CREATE: u16 = 0x0400u16
+
+/// Add to end of object list (`0x0800`).
+pub const NLM_F_APPEND: u16 = 0x0800u16
+
+// Modifiers to DELETE requests
+/// Do not delete recursively (`0x0100`).
+pub const NLM_F_NONREC: u16 = 0x0100u16
+
+/// Delete multiple objects (Linux >= 5.17, `0x0200`).
+pub const NLM_F_BULK: u16 = 0x0200u16
+
+// Modifiers to ACK / ERROR replies
+/// Request payload in `NLMSG_ERROR` was capped to its 16-byte header (`0x0100`).
+pub const NLM_F_CAPPED: u16 = 0x0100u16
+
+/// Extended ACK TLVs follow the echoed request or `NLMSG_DONE` code (`0x0200`).
+pub const NLM_F_ACK_TLVS: u16 = 0x0200u16
+
+// ---------------------------------------------------------------------------
+// Extended ACK Attribute Types (`enum nlmsgerr_attrs`)
+// ---------------------------------------------------------------------------
+
+pub const NLMSGERR_ATTR_UNUSED: u16 = 0u16
+/// Error message string (NUL-terminated UTF-8).
+pub const NLMSGERR_ATTR_MSG: u16 = 1u16
+/// Offset of offending attribute from start of original Netlink header (`u32`).
+pub const NLMSGERR_ATTR_OFFS: u16 = 2u16
+/// Arbitrary subsystem-specific binary cookie.
+pub const NLMSGERR_ATTR_COOKIE: u16 = 3u16
+/// Nested Netlink policy description for rejected attribute.
+pub const NLMSGERR_ATTR_POLICY: u16 = 4u16
+/// Attribute type of a missing required attribute (`u32`).
+pub const NLMSGERR_ATTR_MISS_TYPE: u16 = 5u16
+/// Byte offset of the nested attribute where a required attribute was missing (`u32`).
+pub const NLMSGERR_ATTR_MISS_NEST: u16 = 6u16
+
+// ---------------------------------------------------------------------------
+// Netlink Attribute Flags (`nlattr.nla_type`, `NLA_F_*`)
+// ---------------------------------------------------------------------------
+
+/// Attribute payload contains nested NLA attributes (`0x8000`).
+pub const NLA_F_NESTED: u16 = 0x8000u16
+
+/// Attribute payload is encoded in network (big-endian) byte order (`0x4000`).
+pub const NLA_F_NET_BYTEORDER: u16 = 0x4000u16
+
+/// Mask selecting the bare 14-bit attribute type (`0x3FFF`).
+pub const NLA_TYPE_MASK: u16 = 0x3FFFu16
+
+// ---------------------------------------------------------------------------
+// Netlink Protocol Families (`NETLINK_*`)
+// ---------------------------------------------------------------------------
+
+pub const NETLINK_ROUTE: u16 = 0u16
+pub const NETLINK_USERSOCK: u16 = 2u16
+pub const NETLINK_SOCK_DIAG: u16 = 4u16
+pub const NETLINK_NFLOG: u16 = 5u16
+pub const NETLINK_XFRM: u16 = 6u16
+pub const NETLINK_SELINUX: u16 = 7u16
+pub const NETLINK_ISCSI: u16 = 8u16
+pub const NETLINK_AUDIT: u16 = 9u16
+pub const NETLINK_FIB_LOOKUP: u16 = 10u16
+pub const NETLINK_CONNECTOR: u16 = 11u16
+pub const NETLINK_NETFILTER: u16 = 12u16
+pub const NETLINK_KOBJECT_UEVENT: u16 = 15u16
+pub const NETLINK_GENERIC: u16 = 16u16
+pub const NETLINK_CRYPTO: u16 = 21u16
+pub const NETLINK_SMC: u16 = 22u16
+
+// ---------------------------------------------------------------------------
+// Generic Netlink (`linux/genetlink.h`) Constants
+// ---------------------------------------------------------------------------
+
+/// Fixed length of `struct genlmsghdr` (`4` bytes).
+pub const GENL_HEADER_LEN: u64 = 4u64
+/// Static family ID of the Generic Netlink controller (`nlctrl`, `0x10`).
+pub const GENL_ID_CTRL: u16 = 16u16
+
+pub const CTRL_CMD_NEWFAMILY: u8 = 1u8
+pub const CTRL_CMD_DELFAMILY: u8 = 2u8
+pub const CTRL_CMD_GETFAMILY: u8 = 3u8
+pub const CTRL_CMD_NEWOPS: u8 = 4u8
+pub const CTRL_CMD_DELOPS: u8 = 5u8
+pub const CTRL_CMD_GETOPS: u8 = 6u8
+pub const CTRL_CMD_NEWMCAST_GRP: u8 = 7u8
+pub const CTRL_CMD_DELMCAST_GRP: u8 = 8u8
+pub const CTRL_CMD_GETMCAST_GRP: u8 = 9u8
+pub const CTRL_CMD_GETPOLICY: u8 = 10u8
+
+pub const CTRL_ATTR_FAMILY_ID: u16 = 1u16
+pub const CTRL_ATTR_FAMILY_NAME: u16 = 2u16
+pub const CTRL_ATTR_VERSION: u16 = 3u16
+pub const CTRL_ATTR_HDRSIZE: u16 = 4u16
+pub const CTRL_ATTR_MAXATTR: u16 = 5u16
+pub const CTRL_ATTR_OPS: u16 = 6u16
+pub const CTRL_ATTR_MCAST_GROUPS: u16 = 7u16
+pub const CTRL_ATTR_POLICY: u16 = 8u16
+pub const CTRL_ATTR_OP_POLICY: u16 = 9u16
+pub const CTRL_ATTR_OP: u16 = 10u16
+
+// ---------------------------------------------------------------------------
+// Route Netlink (`linux/rtnetlink.h`, `linux/if_addr.h`, `linux/neighbour.h`)
+// ---------------------------------------------------------------------------
+
+/// Fixed length of `struct ifinfomsg` (`16` bytes).
+pub const IFINFO_HEADER_LEN: u64 = 16u64
+/// Fixed length of `struct ifaddrmsg` (`8` bytes).
+pub const IFADDR_HEADER_LEN: u64 = 8u64
+/// Fixed length of `struct rtmsg` (`12` bytes).
+pub const ROUTE_HEADER_LEN: u64 = 12u64
+/// Fixed length of `struct ndmsg` (`12` bytes).
+pub const NEIGHBOUR_HEADER_LEN: u64 = 12u64
+
+// rtnetlink message types
+pub const RTM_NEWLINK: u16 = 16u16
+pub const RTM_DELLINK: u16 = 17u16
+pub const RTM_GETLINK: u16 = 18u16
+pub const RTM_SETLINK: u16 = 19u16
+pub const RTM_NEWADDR: u16 = 20u16
+pub const RTM_DELADDR: u16 = 21u16
+pub const RTM_GETADDR: u16 = 22u16
+pub const RTM_NEWROUTE: u16 = 24u16
+pub const RTM_DELROUTE: u16 = 25u16
+pub const RTM_GETROUTE: u16 = 26u16
+pub const RTM_NEWNEIGH: u16 = 28u16
+pub const RTM_DELNEIGH: u16 = 29u16
+pub const RTM_GETNEIGH: u16 = 30u16
+
+// Address families (`AF_*`)
+pub const AF_UNSPEC: u8 = 0u8
+pub const AF_INET: u8 = 2u8
+pub const AF_BRIDGE: u8 = 7u8
+pub const AF_INET6: u8 = 10u8
+pub const AF_PACKET: u8 = 17u8
+
+// Common link attribute types (`IFLA_*`)
+pub const IFLA_ADDRESS: u16 = 1u16
+pub const IFLA_BROADCAST: u16 = 2u16
+pub const IFLA_IFNAME: u16 = 3u16
+pub const IFLA_MTU: u16 = 4u16
+pub const IFLA_LINK: u16 = 5u16
+pub const IFLA_QDISC: u16 = 6u16
+pub const IFLA_STATS: u16 = 7u16
+pub const IFLA_OPERSTATE: u16 = 16u16
+pub const IFLA_LINKINFO: u16 = 18u16
+pub const IFLA_STATS64: u16 = 23u16
+pub const IFLA_EXT_MASK: u16 = 29u16
+
+// Common interface address attribute types (`IFA_*`)
+pub const IFA_ADDRESS: u16 = 1u16
+pub const IFA_LOCAL: u16 = 2u16
+pub const IFA_LABEL: u16 = 3u16
+pub const IFA_BROADCAST: u16 = 4u16
+pub const IFA_ANYCAST: u16 = 5u16
+pub const IFA_CACHEINFO: u16 = 6u16
+pub const IFA_FLAGS: u16 = 8u16
+
+// Common route attribute types (`RTA_*`)
+pub const RTA_DST: u16 = 1u16
+pub const RTA_SRC: u16 = 2u16
+pub const RTA_IIF: u16 = 3u16
+pub const RTA_OIF: u16 = 4u16
+pub const RTA_GATEWAY: u16 = 5u16
+pub const RTA_PRIORITY: u16 = 6u16
+pub const RTA_PREFSRC: u16 = 7u16
+pub const RTA_METRICS: u16 = 8u16
+pub const RTA_MULTIPATH: u16 = 9u16
+pub const RTA_TABLE: u16 = 15u16
+
+// Common neighbour attribute types (`NDA_*`)
+pub const NDA_DST: u16 = 1u16
+pub const NDA_LLADDR: u16 = 2u16
+pub const NDA_CACHEINFO: u16 = 3u16
+pub const NDA_PROBES: u16 = 4u16
+pub const NDA_VLAN: u16 = 5u16
+pub const NDA_PORT: u16 = 6u16
+pub const NDA_IFINDEX: u16 = 8u16
+
+// Common interface flags (`IFF_*`)
+pub const IFF_UP: u32 = 0x0001u32
+pub const IFF_BROADCAST: u32 = 0x0002u32
+pub const IFF_LOOPBACK: u32 = 0x0008u32
+pub const IFF_RUNNING: u32 = 0x0040u32
+pub const IFF_MULTICAST: u32 = 0x1000u32
+pub const IFF_LOWER_UP: u32 = 0x10000u32
+
+// Common route types (`RTN_*`) & scopes (`RT_SCOPE_*`)
+pub const RTN_UNICAST: u8 = 1u8
+pub const RTN_LOCAL: u8 = 2u8
+pub const RTN_BROADCAST: u8 = 3u8
+pub const RTN_MULTICAST: u8 = 5u8
+pub const RTN_BLACKHOLE: u8 = 6u8
+pub const RTN_UNREACHABLE: u8 = 7u8
+
+pub const RT_SCOPE_UNIVERSE: u8 = 0u8
+pub const RT_SCOPE_SITE: u8 = 200u8
+pub const RT_SCOPE_LINK: u8 = 253u8
+pub const RT_SCOPE_HOST: u8 = 254u8
+pub const RT_SCOPE_NOWHERE: u8 = 255u8
+
+pub const RT_TABLE_MAIN: u8 = 254u8
+pub const RT_TABLE_LOCAL: u8 = 255u8
+
+// Neighbour states (`NUD_*`)
+pub const NUD_INCOMPLETE: u16 = 0x01u16
+pub const NUD_REACHABLE: u16 = 0x02u16
+pub const NUD_STALE: u16 = 0x04u16
+pub const NUD_DELAY: u16 = 0x08u16
+pub const NUD_PROBE: u16 = 0x10u16
+pub const NUD_FAILED: u16 = 0x20u16
+pub const NUD_NOARP: u16 = 0x40u16
+pub const NUD_PERMANENT: u16 = 0x80u16

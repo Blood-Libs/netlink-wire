@@ -1,0 +1,634 @@
+/// Comprehensive unit and round-trip tests for NLA parsing/iteration (including
+/// 3-level nested NLAs, NLA_F_NET_BYTEORDER, padding 0..3B, typed readers),
+/// Generic Netlink & Route Netlink subsystem headers, and `NlaWriter` /
+/// `NetlinkWriter` / `SliceNlaWriter` / `SliceNetlinkWriter`.
+namespace netlink_wire
+
+test "nla_scalar_types_and_0_to_3_byte_padding" {
+    let w: NlaWriter = NlaWriter.new()
+    w.write_flag(1u16)                    // len=4, pad=0
+    w.write_u8(2u16, 0xABu8)              // len=5, pad=3
+    w.write_i8(3u16, -42i8)               // len=5, pad=3
+    w.write_u16(4u16, 0x1234u16)          // len=6, pad=2
+    w.write_attr(5u16, [1u8, 2u8, 3u8])?  // len=7, pad=1
+    w.write_u32(6u16, 0xDEAD_BEEFu32)     // len=8, pad=0
+    w.write_i32(7u16, -123456i32)         // len=8, pad=0
+    w.write_u64(8u16, 0x0123_4567_89AB_CDEFu64) // len=12, pad=0
+    w.write_i64(9u16, -9_876_543_210i64)  // len=12, pad=0
+    let wire: Vec<u8> = w.finish()?
+
+    let it: NlaIter = NlaIter.new_validated(wire.view_of())?
+    assert it.count()? == 9u64
+
+    let .Some(a1) = it.next()? else { assert false; return }
+    assert a1.kind() == 1u16 && a1.as_flag() && a1.raw_len == 4u16
+
+    let .Some(a2) = it.next()? else { assert false; return }
+    assert a2.kind() == 2u16 && a2.as_u8()? == 0xABu8 && a2.raw_len == 5u16 && a2.aligned_len() == 8u64
+
+    let .Some(a3) = it.next()? else { assert false; return }
+    assert a3.kind() == 3u16 && a3.as_i8()? == -42i8
+
+    let .Some(a4) = it.next()? else { assert false; return }
+    assert a4.kind() == 4u16 && a4.as_u16()? == 0x1234u16 && a4.raw_len == 6u16
+
+    let .Some(a5) = it.next()? else { assert false; return }
+    assert a5.kind() == 5u16 && a5.raw_len == 7u16 && slice_eq(a5.value, [1u8, 2u8, 3u8])
+
+    let .Some(a6) = it.next()? else { assert false; return }
+    assert a6.kind() == 6u16 && a6.as_u32()? == 0xDEAD_BEEFu32
+
+    let .Some(a7) = it.next()? else { assert false; return }
+    assert a7.kind() == 7u16 && a7.as_i32()? == -123456i32
+
+    let .Some(a8) = it.next()? else { assert false; return }
+    assert a8.kind() == 8u16 && a8.as_u64()? == 0x0123_4567_89AB_CDEFu64
+
+    let .Some(a9) = it.next()? else { assert false; return }
+    assert a9.kind() == 9u16 && a9.as_i64()? == -9_876_543_210i64
+
+    assert it.next()? is .None
+    assert it.is_done()
+}
+
+test "nla_network_byteorder_and_combined_flags_vector" {
+    // Real vector from netlink-packet-core/src/nla.rs: IPSET_ATTR_TIMEOUT(3600)
+    let ipset_timeout: [u8; 8] = [0x08u8, 0x00u8, 0x06u8, 0x40u8, 0x00u8, 0x00u8, 0x0eu8, 0x10u8]
+    let v: NlaView = NlaView.parse(ipset_timeout)?
+    assert v.raw_len == 8u16
+    assert v.kind() == 6u16
+    assert v.kind_raw() == (6u16 | NLA_F_NET_BYTEORDER)
+    assert v.is_net_byteorder()
+    assert !v.is_nested()
+    assert v.as_u32_be()? == 3600u32
+
+    // Emit via NlaWriter and verify byte-exact match
+    let w: NlaWriter = NlaWriter.new()
+    w.write_u32_be(6u16, 3600u32)
+    let emitted: Vec<u8> = w.finish()?
+    assert slice_eq(emitted.view_of(), ipset_timeout)
+
+    // Combined NLA_F_NESTED | NLA_F_NET_BYTEORDER | 5
+    let w2: NlaWriter = NlaWriter.new()
+    w2.write_raw(5u16 | NLA_F_NESTED | NLA_F_NET_BYTEORDER, [0x00u8, 0x00u8, 0x0eu8, 0x10u8])?
+    w2.write_u16_be(7u16, 0x0800u16)
+    w2.write_u64_be(8u16, 0x1122_3344_5566_7788u64)
+    let b2: Vec<u8> = w2.finish()?
+
+    let it: NlaIter = NlaIter.new(b2.view_of())
+    let .Some(n1) = it.next()? else { assert false; return }
+    assert n1.kind() == 5u16
+    assert n1.is_nested()
+    assert n1.is_net_byteorder()
+    assert n1.as_u32_be()? == 3600u32
+
+    let .Some(n2) = it.next()? else { assert false; return }
+    assert n2.kind() == 7u16 && n2.is_net_byteorder() && n2.as_u16_be()? == 0x0800u16
+
+    let .Some(n3) = it.next()? else { assert false; return }
+    assert n3.kind() == 8u16 && n3.is_net_byteorder() && n3.as_u64_be()? == 0x1122_3344_5566_7788u64
+}
+
+test "nla_nested_3_levels_deep_roundtrip" {
+    let w: NlaWriter = NlaWriter.new()
+    w.write_str(1u16, "root")?
+    w.begin_nested(10u16)?
+        w.write_u32(11u16, 100u32)
+        w.begin_nested(20u16)?
+            w.write_str(21u16, "lvl2")?
+            w.begin_nested(30u16)?
+                w.write_u8(31u16, 7u8)
+                w.write_u16_be(32u16, 443u16)
+                w.write_ipv4(33u16, Ipv4Addr.new(10u8, 0u8, 0u8, 1u8))
+            w.end_nested()?
+        w.end_nested()?
+        w.write_u32(12u16, 200u32)
+    w.end_nested()?
+    let wire: Vec<u8> = w.finish()?
+
+    let it0: NlaIter = NlaIter.new_validated(wire.view_of())?
+    let .Some(r1) = it0.next()? else { assert false; return }
+    assert r1.kind() == 1u16 && slice_eq(r1.as_cstr()?, "root")
+
+    let .Some(n1) = it0.next()? else { assert false; return }
+    assert n1.kind() == 10u16 && n1.is_nested()
+
+    let it1: NlaIter = n1.nested_iter_validated()?
+    let .Some(c1) = it1.next()? else { assert false; return }
+    assert c1.kind() == 11u16 && c1.as_u32()? == 100u32
+
+    let .Some(n2) = it1.next()? else { assert false; return }
+    assert n2.kind() == 20u16 && n2.is_nested()
+
+    let it2: NlaIter = n2.nested_iter_validated()?
+    let .Some(c2) = it2.next()? else { assert false; return }
+    assert c2.kind() == 21u16 && slice_eq(c2.as_cstr()?, "lvl2")
+
+    let .Some(n3) = it2.next()? else { assert false; return }
+    assert n3.kind() == 30u16 && n3.is_nested()
+
+    let it3: NlaIter = n3.nested_iter_validated()?
+    let .Some(l1) = it3.next()? else { assert false; return }
+    assert l1.kind() == 31u16 && l1.as_u8()? == 7u8
+    let .Some(l2) = it3.next()? else { assert false; return }
+    assert l2.kind() == 32u16 && l2.is_net_byteorder() && l2.as_u16_be()? == 443u16
+    let .Some(l3) = it3.next()? else { assert false; return }
+    assert l3.kind() == 33u16 && l3.as_ipv4()? == Ipv4Addr.new(10u8, 0u8, 0u8, 1u8)
+    assert it3.next()? is .None
+    assert it2.next()? is .None
+
+    let .Some(c3) = it1.next()? else { assert false; return }
+    assert c3.kind() == 12u16 && c3.as_u32()? == 200u32
+    assert it1.next()? is .None
+    assert it0.next()? is .None
+}
+
+test "nla_cstr_and_utf8_edge_cases" {
+    assert slice_eq(parse_cstr([])?, [])
+    assert slice_eq(parse_cstr("eth0")?, "eth0")
+    assert slice_eq(parse_cstr("eth0\0")?, "eth0")
+    assert slice_eq(parse_cstr("eth0\0trash")?, "eth0")
+    assert slice_eq(parse_cstr("\0trash")?, [])
+    assert parse_str("wg0\0")? == "wg0"
+
+    // Strict requires NUL terminator
+    assert slice_eq(parse_cstr_strict("lo\0")?, "lo")
+    let r_nonul: Result<[u8], NetlinkError> = try parse_cstr_strict("lo")
+    assert r_nonul is .Err(.MissingNulTerminator)
+
+    // Invalid UTF-8 rejected
+    let bad_utf8: [u8; 3] = [0xFFu8, 0xFEu8, 0x00u8]
+    let r_bad: Result<[u8], NetlinkError> = try parse_cstr(bad_utf8)
+    assert r_bad is .Err(.InvalidUtf8 { at: 0u64 })
+    let r_bad_str: Result<str, NetlinkError> = try parse_str(bad_utf8)
+    assert r_bad_str is .Err(.InvalidUtf8 { at: 0u64 })
+}
+
+test "nla_ipv4_ipv6_ip_and_mac_addresses" {
+    let v4: Ipv4Addr = Ipv4Addr.new(192u8, 168u8, 1u8, 10u8)
+    let v6: Ipv6Addr = Ipv6Addr.from_octets([
+        0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+    ])
+    let mac: MacAddr = MacAddr.new(0x52u8, 0x54u8, 0x00u8, 0x12u8, 0x34u8, 0x56u8)
+
+    let w: NlaWriter = NlaWriter.new()
+    w.write_ipv4(1u16, v4)
+    w.write_ipv6(2u16, v6)
+    w.write_mac(3u16, mac)
+    let wire: Vec<u8> = w.finish()?
+
+    let it: NlaIter = NlaIter.new(wire.view_of())
+    let .Some(a1) = it.next()? else { assert false; return }
+    assert a1.as_ipv4()? == v4
+    assert a1.as_ip()? == .V4(v4)
+    assert v4.to_u32_be() == 0xC0A8_010Au32
+
+    let .Some(a2) = it.next()? else { assert false; return }
+    assert a2.as_ipv6()? == v6
+    assert a2.as_ip()? == .V6(v6)
+
+    let .Some(a3) = it.next()? else { assert false; return }
+    assert a3.as_mac()? == mac
+
+    // Wrong length rejections
+    let r_v4: Result<Ipv4Addr, NetlinkError> = try parse_ipv4([1u8, 2u8, 3u8])
+    assert r_v4 is .Err(.InvalidValueLength { expected: 4u64, actual: 3u64 })
+    let r_v6: Result<Ipv6Addr, NetlinkError> = try parse_ipv6([1u8; 15])
+    assert r_v6 is .Err(.InvalidValueLength { expected: 16u64, actual: 15u64 })
+    let r_mac: Result<MacAddr, NetlinkError> = try parse_mac([1u8; 5])
+    assert r_mac is .Err(.InvalidValueLength { expected: 6u64, actual: 5u64 })
+    let r_ip: Result<IpAddr, NetlinkError> = try parse_ip([1u8; 8])
+    assert r_ip is .Err(.InvalidValueLength { expected: 4u64, actual: 8u64 })
+}
+
+test "nla_find_and_unpadded_final_nla" {
+    // Final NLA with raw_len=5 and exact 5B buffer (no trailing padding) — tolerated per netlink-packet-core
+    let wire: [u8; 13] = [
+        0x08u8, 0x00u8, 0x01u8, 0x00u8, 0x10u8, 0x00u8, 0x00u8, 0x00u8, // kind=1, u32=16
+        0x05u8, 0x00u8, 0x07u8, 0x00u8, 0x99u8,                         // kind=7, u8=0x99 (no pad)
+    ]
+    let .Some(found) = find_nla(wire, 7u16)? else { assert false; return }
+    assert found.as_u8()? == 0x99u8
+    assert find_nla(wire, 99u16)? is .None
+
+    let it: NlaIter = NlaIter.new_validated(wire)?
+    let .Some(f2) = it.find(7u16)? else { assert false; return }
+    assert f2.as_u8()? == 0x99u8
+    assert it.is_done()
+}
+
+test "nla_validation_rejections" {
+    // Buffer < 4B
+    let r1: Result<NlaView, NetlinkError> = try NlaView.parse([0u8; 3])
+    assert r1 is .Err(.Truncated { needed: 4u64, available: 3u64 })
+
+    // nla_len < 4 (length = 3)
+    let b3: [u8; 4] = [0x03u8, 0x00u8, 0x01u8, 0x00u8]
+    let r2: Result<NlaView, NetlinkError> = try NlaView.parse(b3)
+    assert r2 is .Err(.InvalidNlaLength { length: 3u16, available: 4u64 })
+
+    // nla_len == 0
+    let r3: Result<NlaView, NetlinkError> = try NlaView.parse([0u8; 4])
+    assert r3 is .Err(.InvalidNlaLength { length: 0u16, available: 4u64 })
+
+    // nla_len > buffer len
+    let b8: [u8; 4] = [0x08u8, 0x00u8, 0x01u8, 0x00u8]
+    let r4: Result<NlaView, NetlinkError> = try NlaView.parse(b8)
+    assert r4 is .Err(.InvalidNlaLength { length: 8u16, available: 4u64 })
+
+    // Second attribute truncated (only 2 trailing bytes after 8B attribute)
+    let bad_list: [u8; 10] = [0x08u8, 0x00u8, 0x01u8, 0x00u8, 1u8, 2u8, 3u8, 4u8, 0x04u8, 0x00u8]
+    let r5: Result<NlaIter, NetlinkError> = try NlaIter.new_validated(bad_list)
+    assert r5 is .Err(.Truncated { needed: 4u64, available: 2u64 })
+}
+
+test "genl_header_standard_and_custom_user_header" {
+    let nw: NlaWriter = NlaWriter.new()
+    nw.write_u16(CTRL_ATTR_FAMILY_ID, 27u16)
+    nw.write_str(CTRL_ATTR_FAMILY_NAME, "wireguard")?
+    nw.write_u32(CTRL_ATTR_VERSION, 1u32)
+    let nlas: Vec<u8> = nw.finish()?
+
+    let mw: NetlinkWriter = NetlinkWriter.new()
+    mw.write_genl(
+        GENL_ID_CTRL,
+        NLM_F_REQUEST | NLM_F_ACK,
+        42u32,
+        1000u32,
+        GenlHeader.new(CTRL_CMD_GETFAMILY, 2u8),
+        nlas.view_of(),
+    )?
+    let wire: Vec<u8> = mw.finish()?
+
+    let msg: NetlinkMessageView = NetlinkMessageView.parse(wire.view_of())?
+    let genl: GenlMessageView = GenlMessageView.parse(msg.payload)?
+    assert genl.header.cmd == CTRL_CMD_GETFAMILY
+    assert genl.header.version == 2u8
+    assert genl.header.reserved == 0u16
+    assert genl.user_header.len() == 0u64
+
+    let it: NlaIter = genl.nla_iter()
+    let .Some(a1) = it.next()? else { assert false; return }
+    assert a1.kind() == CTRL_ATTR_FAMILY_ID && a1.as_u16()? == 27u16
+    let .Some(a2) = it.next()? else { assert false; return }
+    assert a2.kind() == CTRL_ATTR_FAMILY_NAME && a2.as_str()? == "wireguard"
+    let .Some(a3) = it.next()? else { assert false; return }
+    assert a3.kind() == CTRL_ATTR_VERSION && a3.as_u32()? == 1u32
+    assert it.next()? is .None
+
+    // Custom 5-byte user header aligned to 8 bytes before NLAs (4 + 8 = 12 bytes before NLA)
+    let custom_payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    custom_payload.push_byte(3u8)
+    custom_payload.push_byte(1u8)
+    custom_payload.push_u16_le(0u16)
+    custom_payload.push_bytes([0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0u8, 0u8, 0u8])
+    custom_payload.push_bytes(nlas.view_of())
+    let gv2: GenlMessageView = GenlMessageView.parse_with_user_hdr(custom_payload.view_of(), 5u64)?
+    assert gv2.header.cmd == 3u8
+    assert gv2.user_header.len() == 5u64
+    assert gv2.user_header[4u64] == 0xEEu8
+    assert gv2.nla_iter().count()? == 3u64
+}
+
+test "rtnetlink_ifinfo_ifaddr_route_neighbour_roundtrip" {
+    let mw: NetlinkWriter = NetlinkWriter.new()
+
+    // 1. IfInfo (16B)
+    let ifi_hdr: IfInfoHeader = IfInfoHeader.new(AF_UNSPEC, 1u16, 3i32, IFF_UP | IFF_LOWER_UP | IFF_RUNNING, 0xFFFF_FFFFu32)
+    mw.begin_rtnetlink(RTM_NEWLINK, NLM_F_MULTI, 1u32, 2u32, .IfInfo(ifi_hdr))?
+    mw.write_nla_str(IFLA_IFNAME, "ens3")?
+    mw.write_nla_u32(IFLA_MTU, 9000u32)
+    mw.write_nla_mac(IFLA_ADDRESS, MacAddr.new(0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8))
+    mw.end_message()?
+
+    // 2. IfAddr (8B)
+    let ifa_hdr: IfAddrHeader = IfAddrHeader.new(AF_INET, 24u8, 0x80u8, RT_SCOPE_UNIVERSE, 3u32)
+    mw.begin_rtnetlink(RTM_NEWADDR, NLM_F_MULTI, 1u32, 2u32, .IfAddr(ifa_hdr))?
+    mw.write_nla_ipv4(IFA_ADDRESS, Ipv4Addr.new(10u8, 20u8, 30u8, 40u8))
+    mw.write_nla_str(IFA_LABEL, "ens3")?
+    mw.end_message()?
+
+    // 3. Route (12B)
+    let rt_hdr: RouteHeader = RouteHeader.new(AF_INET, 24u8, 0u8, 0u8, RT_TABLE_MAIN, 4u8, RT_SCOPE_UNIVERSE, RTN_UNICAST, 0u32)
+    mw.begin_rtnetlink(RTM_NEWROUTE, NLM_F_MULTI, 1u32, 2u32, .Route(rt_hdr))?
+    mw.write_nla_ipv4(RTA_DST, Ipv4Addr.new(10u8, 20u8, 30u8, 0u8))
+    mw.write_nla_ipv4(RTA_GATEWAY, Ipv4Addr.new(10u8, 20u8, 30u8, 1u8))
+    mw.write_nla_u32(RTA_OIF, 3u32)
+    mw.write_nla_u32(RTA_PRIORITY, 100u32)
+    mw.end_message()?
+
+    // 4. Neighbour (12B)
+    let nd_hdr: NeighbourHeader = NeighbourHeader.new(AF_INET, 3i32, NUD_REACHABLE, 0u8, RTN_UNICAST)
+    mw.begin_rtnetlink(RTM_NEWNEIGH, NLM_F_MULTI, 1u32, 2u32, .Neighbour(nd_hdr))?
+    mw.write_nla_ipv4(NDA_DST, Ipv4Addr.new(10u8, 20u8, 30u8, 1u8))
+    mw.write_nla_mac(NDA_LLADDR, MacAddr.new(0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8))
+    mw.write_nla_u32(NDA_PROBES, 1u32)
+    mw.end_message()?
+
+    mw.write_done(0u16, 1u32, 2u32, .Some(0i32), [])?
+    let wire: Vec<u8> = mw.finish()?
+
+    let it: NetlinkMessageIter = NetlinkMessageIter.new(wire.view_of())
+
+    let .Some(m1) = it.next()? else { assert false; return }
+    let v1: IfInfoMessageView = IfInfoMessageView.parse(m1.payload)?
+    assert v1.header == ifi_hdr
+    let .Some(n_ifname) = find_nla(v1.nlas, IFLA_IFNAME)? else { assert false; return }
+    assert slice_eq(n_ifname.as_cstr()?, "ens3")
+    let .Some(n_mtu) = find_nla(v1.nlas, IFLA_MTU)? else { assert false; return }
+    assert n_mtu.as_u32()? == 9000u32
+
+    let .Some(m2) = it.next()? else { assert false; return }
+    let v2: IfAddrMessageView = IfAddrMessageView.parse(m2.payload)?
+    assert v2.header == ifa_hdr
+    let .Some(n_addr) = find_nla(v2.nlas, IFA_ADDRESS)? else { assert false; return }
+    assert n_addr.as_ipv4()? == Ipv4Addr.new(10u8, 20u8, 30u8, 40u8)
+
+    let .Some(m3) = it.next()? else { assert false; return }
+    let v3: RouteMessageView = RouteMessageView.parse(m3.payload)?
+    assert v3.header == rt_hdr
+    let .Some(n_gw) = find_nla(v3.nlas, RTA_GATEWAY)? else { assert false; return }
+    assert n_gw.as_ipv4()? == Ipv4Addr.new(10u8, 20u8, 30u8, 1u8)
+
+    let .Some(m4) = it.next()? else { assert false; return }
+    let v4: NeighbourMessageView = NeighbourMessageView.parse(m4.payload)?
+    assert v4.header == nd_hdr
+    let .Some(n_ll) = find_nla(v4.nlas, NDA_LLADDR)? else { assert false; return }
+    assert n_ll.as_mac()? == MacAddr.new(0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8)
+
+    let .Some(m5) = it.next()? else { assert false; return }
+    assert m5.is_done()
+    assert it.next()? is .None
+}
+
+test "subsystem_header_truncation_rejections" {
+    let r1: Result<GenlMessageView, NetlinkError> = try GenlMessageView.parse([0u8; 3])
+    assert r1 is .Err(.InvalidSubsystemHeader { expected: 4u64, actual: 3u64 })
+
+    let r2: Result<IfInfoMessageView, NetlinkError> = try IfInfoMessageView.parse([0u8; 15])
+    assert r2 is .Err(.InvalidSubsystemHeader { expected: 16u64, actual: 15u64 })
+
+    let r3: Result<IfAddrMessageView, NetlinkError> = try IfAddrMessageView.parse([0u8; 7])
+    assert r3 is .Err(.InvalidSubsystemHeader { expected: 8u64, actual: 7u64 })
+
+    let r4: Result<RouteMessageView, NetlinkError> = try RouteMessageView.parse([0u8; 11])
+    assert r4 is .Err(.InvalidSubsystemHeader { expected: 12u64, actual: 11u64 })
+
+    let r5: Result<NeighbourMessageView, NetlinkError> = try NeighbourMessageView.parse([0u8; 11])
+    assert r5 is .Err(.InvalidSubsystemHeader { expected: 12u64, actual: 11u64 })
+}
+
+test "slice_writers_roundtrip_and_buffer_too_small" {
+    let nla_buf: [u8; 64] = [0u8; 64]
+    let snw: SliceNlaWriter = SliceNlaWriter.new()
+    snw.write_u8(mut nla_buf, 1u16, 42u8)?
+    snw.begin_nested(mut nla_buf, 2u16)?
+    snw.write_u32_be(mut nla_buf, 3u16, 8080u32)?
+    snw.write_cstr(mut nla_buf, 4u16, "br0")?
+    snw.end_nested(mut nla_buf)?
+    let nla_len: u64 = snw.written_len()
+
+    let msg_buf: [u8; 128] = [0u8; 128]
+    let smw: SliceNetlinkWriter = SliceNetlinkWriter.new()
+    smw.write_genl(
+        mut msg_buf,
+        GENL_ID_CTRL,
+        NLM_F_REQUEST,
+        12u32,
+        34u32,
+        GenlHeader.new(CTRL_CMD_NEWFAMILY, 1u8),
+        nla_buf[0u64..nla_len],
+    )?
+    let msg_len: u64 = smw.written_len()
+
+    let parsed: NetlinkMessageView = NetlinkMessageView.parse(msg_buf[0u64..msg_len])?
+    assert parsed.header.message_type == GENL_ID_CTRL
+    let gv: GenlMessageView = GenlMessageView.parse(parsed.payload)?
+    assert gv.header.cmd == CTRL_CMD_NEWFAMILY
+    let it: NlaIter = gv.nla_iter()
+    let .Some(a1) = it.next()? else { assert false; return }
+    assert a1.as_u8()? == 42u8
+    let .Some(a2) = it.next()? else { assert false; return }
+    assert a2.is_nested()
+    let sub: NlaIter = a2.nested_iter()
+    let .Some(s1) = sub.next()? else { assert false; return }
+    assert s1.is_net_byteorder() && s1.as_u32_be()? == 8080u32
+    let .Some(s2) = sub.next()? else { assert false; return }
+    assert slice_eq(s2.as_cstr()?, "br0")
+
+    // BufferTooSmall rejection
+    let tiny: [u8; 12] = [0u8; 12]
+    let smw2: SliceNetlinkWriter = SliceNetlinkWriter.new()
+    let r_small: Result<(), NetlinkError> = try smw2.begin_message(mut tiny, 16u16, 0u16, 0u32, 0u32)
+    assert r_small is .Err(.BufferTooSmall { needed: 16u64, available: 12u64 })
+}
+
+test "writer_invariant_errors_and_clear_reuse" {
+    // Unclosed nested frame on finish
+    let nw: NlaWriter = NlaWriter.new()
+    nw.begin_nested(1u16)?
+    let r1: Result<Vec<u8>, NetlinkError> = try nw.finish()
+    assert r1 is .Err(.UnclosedFrame)
+
+    // NoOpenFrame on end_nested
+    let nw2: NlaWriter = NlaWriter.new()
+    let r2: Result<(), NetlinkError> = try nw2.end_nested()
+    assert r2 is .Err(.NoOpenFrame)
+
+    // NestingTooDeep (> 16)
+    let nw3: NlaWriter = NlaWriter.new()
+    let d: u64 = 0u64
+    while d < MAX_NEST_DEPTH {
+        nw3.begin_nested(1u16)?
+        d += 1u64
+    }
+    let r3: Result<(), NetlinkError> = try nw3.begin_nested(1u16)
+    assert r3 is .Err(.NestingTooDeep { max_depth: 16u64 })
+    nw3.clear()
+    assert nw3.len() == 0u64 && nw3.depth() == 0u64
+
+    // NetlinkWriter: MessageAlreadyOpen, NoOpenFrame, UnclosedFrame, InvalidInput
+    let mw: NetlinkWriter = NetlinkWriter.new()
+    let r_no: Result<(), NetlinkError> = try mw.end_message()
+    assert r_no is .Err(.NoOpenFrame)
+
+    mw.begin_message(16u16, 0u16, 1u32, 1u32)?
+    let r_dup: Result<(), NetlinkError> = try mw.begin_message(16u16, 0u16, 2u32, 1u32)
+    assert r_dup is .Err(.MessageAlreadyOpen)
+
+    mw.begin_nested(5u16)?
+    let r_unc: Result<(), NetlinkError> = try mw.end_message()
+    assert r_unc is .Err(.UnclosedFrame)
+    mw.end_nested()?
+    mw.end_message()?
+
+    // Done without code but with ext_ack_nlas rejected
+    let r_done_bad: Result<(), NetlinkError> = try mw.write_done(0u16, 1u32, 1u32, .None, [4u8, 0u8, 1u8, 0u8])
+    assert r_done_bad is .Err(.InvalidInput)
+
+    // Error with ext_ack_nlas but empty orig_request rejected
+    let r_err_bad: Result<(), NetlinkError> = try mw.write_error(0u16, 1u32, 1u32, -22i32, [], [4u8, 0u8, 1u8, 0u8])
+    assert r_err_bad is .Err(.InvalidInput)
+}
+
+test "write_rtnetlink_and_end_message_unpadded" {
+    let nla_w: NlaWriter = NlaWriter.new()
+    nla_w.write_u32(IFLA_MTU, 1420u32)
+    let nlas: Vec<u8> = nla_w.finish()?
+
+    let mw: NetlinkWriter = NetlinkWriter.new()
+    mw.write_rtnetlink(
+        RTM_NEWLINK,
+        NLM_F_REQUEST,
+        9u32,
+        10u32,
+        .IfInfo(IfInfoHeader.new(AF_UNSPEC, 1u16, 5i32, IFF_UP, 0u32)),
+        nlas.view_of(),
+    )?
+    let wire1: Vec<u8> = mw.finish()?
+    assert wire1.len() == 40u64
+
+    let mw2: NetlinkWriter = NetlinkWriter.new()
+    mw2.begin_message(50u16, 0u16, 1u32, 2u32)?
+    mw2.write_bytes([0xAAu8, 0xBBu8, 0xCCu8])
+    mw2.end_message_unpadded()?
+    let wire2: Vec<u8> = mw2.finish()?
+    assert wire2.len() == 19u64
+
+    let it: NetlinkMessageIter = NetlinkMessageIter.new(wire2.view_of())
+    let .Some(m) = it.next()? else { assert false; return }
+    assert m.header.length == 19u32
+    assert slice_eq(m.payload, [0xAAu8, 0xBBu8, 0xCCu8])
+    assert it.next()? is .None
+}
+
+test "nla_maximum_length_65535_and_too_large_rejection" {
+    // Maximum representable NLA: raw_len = 65535 (4B header + 65531B value)
+    let buf: Vec<u8> = Vec.filled<u8>(65535u64, 0x5Au8)
+    let s: [u8] = buf.items.slice_mut(0u64, 4u64)
+    std.bytes.store_u16_le_slice(mut s, 0u64, 65535u16)
+    std.bytes.store_u16_le_slice(mut s, 2u64, 0x1234u16)
+    let nla: NlaView = NlaView.parse(buf.view_of())?
+    assert nla.raw_len == 65535u16
+    assert nla.kind() == 0x1234u16
+    assert nla.value_len() == NLA_MAX_VALUE_LEN
+    assert nla.value[0u64] == 0x5Au8
+    assert nla.value[NLA_MAX_VALUE_LEN - 1u64] == 0x5Au8
+
+    // Attempting to emit > 65531B value fails with NlaTooLarge
+    let too_big: Vec<u8> = Vec.filled<u8>(NLA_MAX_VALUE_LEN + 1u64, 0u8)
+    let nw: NlaWriter = NlaWriter.new()
+    let r: Result<(), NetlinkError> = try nw.write_attr(1u16, too_big.view_of())
+    assert r is .Err(.NlaTooLarge { length: 65532u64 })
+}
+
+test "slice_netlink_writer_rtnetlink_and_error_with_ext_ack" {
+    let orig: [u8; 16] = [0u8; 16]
+    NetlinkHeader.from_wire(32u32, RTM_NEWADDR, NLM_F_REQUEST, 55u32, 9u32).write_into(mut orig)?
+
+    let ext_buf: [u8; 64] = [0u8; 64]
+    let snw: SliceNlaWriter = SliceNlaWriter.new()
+    snw.write_cstr(mut ext_buf, NLMSGERR_ATTR_MSG, "addr conflict")?
+    snw.write_u32(mut ext_buf, NLMSGERR_ATTR_OFFS, 24u32)?
+
+    let out: [u8; 256] = [0u8; 256]
+    let smw: SliceNetlinkWriter = SliceNetlinkWriter.new()
+    smw.write_rtnetlink(
+        mut out,
+        RTM_NEWADDR,
+        NLM_F_MULTI,
+        55u32,
+        9u32,
+        .IfAddr(IfAddrHeader.new(AF_INET, 24u8, 0u8, RT_SCOPE_LINK, 4u32)),
+        [],
+    )?
+    smw.write_error(
+        mut out,
+        NLM_F_CAPPED,
+        55u32,
+        9u32,
+        -17i32,
+        orig,
+        ext_buf[0u64..snw.written_len()],
+    )?
+    let total: u64 = smw.written_len()
+
+    let it: NetlinkMessageIter = NetlinkMessageIter.new(out[0u64..total])
+    let .Some(m1) = it.next()? else { assert false; return }
+    assert m1.header.message_type == RTM_NEWADDR
+    let ifa: IfAddrMessageView = IfAddrMessageView.parse(m1.payload)?
+    assert ifa.header.prefix_len == 24u8 && ifa.header.index == 4u32
+
+    let .Some(m2) = it.next()? else { assert false; return }
+    let err: ErrorMessageView = m2.as_error()?
+    assert err.code == .Some(-17i32)
+    assert err.ext_ack_offset()? == .Some(24u32)
+    let .Some(s) = err.ext_ack_msg()? else { assert false; return }
+    assert slice_eq(s, "addr conflict")
+    assert it.next()? is .None
+}
+
+test "ext_ack_attr_other_and_iterator_remaining_bytes" {
+    let nw: NlaWriter = NlaWriter.new()
+    nw.write_u32(99u16, 777u32)
+    nw.write_u16(100u16, 123u16)
+    let wire: Vec<u8> = nw.finish()?
+
+    let it: NlaIter = NlaIter.new(wire.view_of())
+    assert it.remaining_bytes().len() == 16u64
+    let .Some(a1) = it.next()? else { assert false; return }
+    assert it.position() == 8u64
+    assert it.remaining_bytes().len() == 8u64
+    let .Other(ov) = ExtAckAttrView.parse(a1)? else { assert false; return }
+    assert ov.kind() == 99u16 && ov.as_u32()? == 777u32
+
+    let .Some(a2) = it.next()? else { assert false; return }
+    assert a2.kind() == 100u16 && a2.as_u16()? == 123u16
+    assert it.remaining_bytes().len() == 0u64
+    assert it.is_done()
+}
+
+test "netlink_writer_clear_and_reuse_for_multiple_streams" {
+    let mw: NetlinkWriter = NetlinkWriter.new()
+    mw.write_noop(0u16, 1u32, 2u32)?
+    assert mw.len() == 16u64
+    assert mw.as_bytes().len() == 16u64
+
+    mw.clear()
+    assert mw.len() == 0u64
+    mw.write_done(0u16, 99u32, 7u32, .Some(-5i32), [])?
+    let wire: Vec<u8> = mw.finish()?
+    assert wire.len() == 20u64
+
+    let it: NetlinkMessageIter = NetlinkMessageIter.new(wire.view_of())
+    assert it.remaining_bytes().len() == 20u64
+    let .Some(m) = it.next()? else { assert false; return }
+    assert m.as_done()?.code == -5i32
+    assert it.remaining_bytes().len() == 0u64
+}
+
+test "typed_integer_wrong_length_rejections" {
+    let r_u8: Result<u8, NetlinkError> = try parse_u8([1u8, 2u8])
+    assert r_u8 is .Err(.InvalidValueLength { expected: 1u64, actual: 2u64 })
+    let r_i8: Result<i8, NetlinkError> = try parse_i8([])
+    assert r_i8 is .Err(.InvalidValueLength { expected: 1u64, actual: 0u64 })
+    let r_u16: Result<u16, NetlinkError> = try parse_u16([1u8])
+    assert r_u16 is .Err(.InvalidValueLength { expected: 2u64, actual: 1u64 })
+    let r_u16_be: Result<u16, NetlinkError> = try parse_u16_be([1u8, 2u8, 3u8])
+    assert r_u16_be is .Err(.InvalidValueLength { expected: 2u64, actual: 3u64 })
+    let r_i16: Result<i16, NetlinkError> = try parse_i16([1u8])
+    assert r_i16 is .Err(.InvalidValueLength { expected: 2u64, actual: 1u64 })
+    let r_u32: Result<u32, NetlinkError> = try parse_u32([1u8, 2u8, 3u8])
+    assert r_u32 is .Err(.InvalidValueLength { expected: 4u64, actual: 3u64 })
+    let r_u32_be: Result<u32, NetlinkError> = try parse_u32_be([1u8])
+    assert r_u32_be is .Err(.InvalidValueLength { expected: 4u64, actual: 1u64 })
+    let r_i32: Result<i32, NetlinkError> = try parse_i32([1u8, 2u8])
+    assert r_i32 is .Err(.InvalidValueLength { expected: 4u64, actual: 2u64 })
+    let r_u64: Result<u64, NetlinkError> = try parse_u64([1u8; 7])
+    assert r_u64 is .Err(.InvalidValueLength { expected: 8u64, actual: 7u64 })
+    let r_u64_be: Result<u64, NetlinkError> = try parse_u64_be([1u8; 9])
+    assert r_u64_be is .Err(.InvalidValueLength { expected: 8u64, actual: 9u64 })
+    let r_i64: Result<i64, NetlinkError> = try parse_i64([1u8; 4])
+    assert r_i64 is .Err(.InvalidValueLength { expected: 8u64, actual: 4u64 })
+}

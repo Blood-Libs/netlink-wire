@@ -1,0 +1,127 @@
+/// Zero-allocation error taxonomy (`NetlinkError`) and checked arithmetic,
+/// 4-byte alignment, and slice helpers for the Linux Netlink (RFC 3549) codec.
+///
+/// Every variant of `NetlinkError` is `@derive(Copy, Eq, Show)` so zero-allocation
+/// streaming parsers and `@budget(max_heap_allocs: 0)` callers stay heap-free on
+/// both success and failure paths.
+namespace netlink_wire
+
+/// All recoverable parsing, validation, and encoding errors for Netlink wire streams.
+@derive(Copy, Eq, Show)
+pub enum NetlinkError {
+    /// Input buffer ended before the required number of bytes were available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// `nlmsg_len` was smaller than `16` bytes or exceeded the available buffer.
+    InvalidMessageLength { pub length: u32, pub available: u64 }
+    /// `NLMSG_ERROR` payload was shorter than the 4-byte error code (`nlmsgerr.error`).
+    InvalidErrorLength { pub available: u64 }
+    /// `NLMSG_DONE` payload had 1..=3 bytes (must be empty or at least 4 bytes for `i32` code).
+    InvalidDoneLength { pub available: u64 }
+    /// Embedded original request header inside `NLMSG_ERROR` with `NLM_F_ACK_TLVS` was invalid or truncated.
+    InvalidEmbeddedHeader { pub length: u32, pub available: u64 }
+    /// `nla_len` was smaller than `4` bytes or exceeded the remaining attribute buffer.
+    InvalidNlaLength { pub length: u16, pub available: u64 }
+    /// Typed NLA reader expected a different payload byte length.
+    InvalidValueLength { pub expected: u64, pub actual: u64 }
+    /// String NLA payload contained ill-formed UTF-8 starting at byte offset `at`.
+    InvalidUtf8 { pub at: u64 }
+    /// Strict C-string NLA payload lacked a terminating NUL byte (`0x00`).
+    MissingNulTerminator
+    /// Subsystem header (`genlmsghdr`, `ifinfomsg`, `ifaddrmsg`, `rtmsg`, `ndmsg`) was truncated.
+    InvalidSubsystemHeader { pub expected: u64, pub actual: u64 }
+    /// Attribute payload exceeded `NLA_MAX_VALUE_LEN` (`65531` bytes).
+    NlaTooLarge { pub length: u64 }
+    /// Netlink message exceeded `u32.MAX` bytes or could not be framed.
+    MessageTooLarge { pub length: u64 }
+    /// Nesting depth exceeded the maximum supported writer nesting stack (`16` levels).
+    NestingTooDeep { pub max_depth: u64 }
+    /// Tried to finish a message or writer while a nested NLA or message frame was still open.
+    UnclosedFrame
+    /// Called `end_nested` or `end_message` without a matching open frame.
+    NoOpenFrame
+    /// Called `begin_message` while another message frame was already open.
+    MessageAlreadyOpen
+    /// Caller-supplied mutable destination slice was too small for the encoded wire bytes.
+    BufferTooSmall { pub needed: u64, pub available: u64 }
+    /// Encoder received an inconsistent combination of fields (e.g. extended ACK without code or valid echoed header).
+    InvalidInput
+    /// Checked unsigned integer arithmetic overflowed `u64`.
+    IntegerOverflow
+}
+
+// ---------------------------------------------------------------------------
+// Checked Arithmetic, 4-Byte Alignment & Zero-Alloc Slice Utilities
+// ---------------------------------------------------------------------------
+
+/// Checked `a + b` returning `.IntegerOverflow` on `u64` wrap.
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { NetlinkError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+/// Mask clearing the lowest 2 bits for 4-byte Netlink / NLA alignment (`~3u64`).
+priv const ALIGN4_MASK: u64 = 0xFFFF_FFFF_FFFF_FFFCu64
+
+/// RFC 3549 `NLMSG_ALIGN(len)`: round `len` up to the next multiple of `4` bytes.
+/// Saturates at `ALIGN4_MASK` instead of overflowing if `len > std.u64.MAX - 3`.
+@inline(always)
+pub fn nlmsg_align(len: u64) -> u64 {
+    if len > std.u64.MAX - 3u64 {
+        ALIGN4_MASK
+    } else {
+        (len + 3u64) & ALIGN4_MASK
+    }
+}
+
+/// Checked `NLMSG_ALIGN(len)` failing with `.IntegerOverflow` when `len > std.u64.MAX - 3`.
+@inline(always)
+pub fn nlmsg_align_checked(len: u64) -> u64 fails { NetlinkError } {
+    if len > std.u64.MAX - 3u64 {
+        fail .IntegerOverflow
+    }
+    (len + 3u64) & ALIGN4_MASK
+}
+
+/// Linux UAPI `NLA_ALIGN(len)`: round `len` up to the next multiple of `4` bytes.
+@inline(always)
+pub fn nla_align(len: u64) -> u64 {
+    nlmsg_align(len)
+}
+
+/// Checked `NLA_ALIGN(len)` failing with `.IntegerOverflow` when `len > std.u64.MAX - 3`.
+@inline(always)
+pub fn nla_align_checked(len: u64) -> u64 fails { NetlinkError } {
+    nlmsg_align_checked(len)?
+}
+
+/// Number of zero padding bytes (`0..=3`) required to pad `len` to a 4-byte Netlink boundary.
+@inline(always)
+pub fn nlmsg_pad_len(len: u64) -> u64 {
+    (4u64 - (len & 3u64)) & 3u64
+}
+
+/// Number of zero padding bytes (`0..=3`) required to pad `len` to a 4-byte NLA boundary.
+@inline(always)
+pub fn nla_pad_len(len: u64) -> u64 {
+    (4u64 - (len & 3u64)) & 3u64
+}
+
+/// Zero-allocation byte-slice equality helper.
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}

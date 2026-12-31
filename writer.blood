@@ -1,0 +1,1176 @@
+/// Canonical Netlink & NLA wire encoders with automatic 4-byte alignment padding
+/// and length backpatching:
+/// - `NlaWriter` & `NetlinkWriter`: growable writers over `std.bytes.Bytes`
+/// - `SliceNlaWriter` & `SliceNetlinkWriter`: zero-allocation writers directly into caller `mut [u8]`
+///
+/// Both writer families support arbitrarily nested `begin_nested` / `end_nested`
+/// (up to 16 levels deep) backpatching the `u16` `nla_len` with `NLA_F_NESTED`,
+/// `begin_message` / `end_message` backpatching `nlmsg_len` + 4B stream padding,
+/// and typed helpers (`write_error`, `write_done`, `write_genl`, `write_rtnetlink`).
+namespace netlink_wire
+
+/// Maximum supported nested NLA depth in `NlaWriter`, `NetlinkWriter`, and slice writers.
+pub const MAX_NEST_DEPTH: u64 = 16u64
+
+// ---------------------------------------------------------------------------
+// Internal Byte-Buffer Helpers (std.bytes.Bytes & mut [u8])
+// ---------------------------------------------------------------------------
+
+priv fn push_zeros_bytes(mut buf: std.bytes.Bytes, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        buf.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+priv fn push_nla_to_bytes(
+    mut buf: std.bytes.Bytes,
+    nla_type_raw: u16,
+    value: [u8],
+) fails { NetlinkError } {
+    let vlen: u64 = value.len()
+    if vlen > NLA_MAX_VALUE_LEN {
+        fail .NlaTooLarge { length: vlen }
+    }
+    let raw_len: u64 = NLA_HEADER_LEN + vlen
+    buf.push_u16_le(raw_len.to_u16())
+    buf.push_u16_le(nla_type_raw)
+    buf.push_bytes(value)
+    push_zeros_bytes(mut buf, nla_pad_len(raw_len))
+}
+
+priv fn push_genl_to_bytes(mut buf: std.bytes.Bytes, h: GenlHeader) {
+    buf.push_byte(h.cmd)
+    buf.push_byte(h.version)
+    buf.push_u16_le(h.reserved)
+}
+
+priv fn push_ifinfo_to_bytes(mut buf: std.bytes.Bytes, h: IfInfoHeader) {
+    buf.push_byte(h.family)
+    buf.push_byte(h.pad)
+    buf.push_u16_le(h.link_type)
+    buf.push_u32_le(h.index.to_u32())
+    buf.push_u32_le(h.flags)
+    buf.push_u32_le(h.change)
+}
+
+priv fn push_ifaddr_to_bytes(mut buf: std.bytes.Bytes, h: IfAddrHeader) {
+    buf.push_byte(h.family)
+    buf.push_byte(h.prefix_len)
+    buf.push_byte(h.flags)
+    buf.push_byte(h.scope)
+    buf.push_u32_le(h.index)
+}
+
+priv fn push_route_to_bytes(mut buf: std.bytes.Bytes, h: RouteHeader) {
+    buf.push_byte(h.family)
+    buf.push_byte(h.dst_len)
+    buf.push_byte(h.src_len)
+    buf.push_byte(h.tos)
+    buf.push_byte(h.table)
+    buf.push_byte(h.protocol)
+    buf.push_byte(h.scope)
+    buf.push_byte(h.route_type)
+    buf.push_u32_le(h.flags)
+}
+
+priv fn push_neighbour_to_bytes(mut buf: std.bytes.Bytes, h: NeighbourHeader) {
+    buf.push_byte(h.family)
+    buf.push_byte(h.pad1)
+    buf.push_u16_le(h.pad2)
+    buf.push_u32_le(h.ifindex.to_u32())
+    buf.push_u16_le(h.state)
+    buf.push_byte(h.flags)
+    buf.push_byte(h.ndm_type)
+}
+
+priv fn push_rtnetlink_to_bytes(mut buf: std.bytes.Bytes, h: RtnetlinkHeader) {
+    match h {
+        .IfInfo(x) => push_ifinfo_to_bytes(mut buf, x),
+        .IfAddr(x) => push_ifaddr_to_bytes(mut buf, x),
+        .Route(x) => push_route_to_bytes(mut buf, x),
+        .Neighbour(x) => push_neighbour_to_bytes(mut buf, x),
+    }
+}
+
+priv fn slice_reserve(dst_len: u64, pos: u64, need: u64) -> u64 fails { NetlinkError } {
+    let end: u64 = checked_add_u64(pos, need)?
+    if end > dst_len {
+        fail .BufferTooSmall { needed: end, available: dst_len }
+    }
+    end
+}
+
+priv fn slice_copy(mut dst: [u8], at: u64, src: [u8]) {
+    let i: u64 = 0u64
+    let n: u64 = src.len()
+    while i < n {
+        dst[at + i] = src[i]
+        i += 1u64
+    }
+}
+
+priv fn slice_zero(mut dst: [u8], at: u64, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        dst[at + i] = 0u8
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Growable NlaWriter (over std.bytes.Bytes)
+// ---------------------------------------------------------------------------
+
+/// Canonical growable Netlink Attribute writer over `std.bytes.Bytes` with
+/// automatic 4-byte zero padding and `begin_nested` / `end_nested` backpatching.
+pub struct NlaWriter {
+    priv buf: std.bytes.Bytes
+    priv nest_starts: [u64; 16]
+    priv nest_depth: u64
+}
+
+pub fn NlaWriter.new() -> NlaWriter {
+    NlaWriter.with_capacity(128u64)
+}
+
+pub fn NlaWriter.with_capacity(cap: u64) -> NlaWriter {
+    NlaWriter {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        nest_starts: [0u64; 16],
+        nest_depth: 0u64,
+    }
+}
+
+@inline(always)
+pub fn NlaWriter.len(w: NlaWriter) -> u64 {
+    w.buf.len()
+}
+
+@inline(always)
+pub fn NlaWriter.depth(w: NlaWriter) -> u64 {
+    w.nest_depth
+}
+
+@inline(always)
+pub fn NlaWriter.as_bytes(w: NlaWriter) -> [u8] from { w } {
+    w.buf.view_of()
+}
+
+pub fn NlaWriter.clear(mut w: NlaWriter) {
+    w.buf.clear()
+    w.nest_depth = 0u64
+}
+
+/// Consume `w` and return its encoded bytes; fails `.UnclosedFrame` if any nested NLA is open.
+pub fn NlaWriter.finish(move w: NlaWriter) -> Vec<u8> fails { NetlinkError } {
+    if w.nest_depth != 0u64 {
+        fail .UnclosedFrame
+    }
+    match move w {
+        NlaWriter { buf, .. } => buf.into_vec(),
+    }
+}
+
+/// Append a raw NLA using the exact `nla_type_raw` word (including any flag bits).
+pub fn NlaWriter.write_raw(
+    mut w: NlaWriter,
+    nla_type_raw: u16,
+    value: [u8],
+) fails { NetlinkError } {
+    push_nla_to_bytes(mut w.buf, nla_type_raw, value)?
+}
+
+/// Append a plain NLA with bare type `kind` (flags cleared).
+pub fn NlaWriter.write_attr(mut w: NlaWriter, kind: u16, value: [u8]) fails { NetlinkError } {
+    push_nla_to_bytes(mut w.buf, kind & NLA_TYPE_MASK, value)?
+}
+
+/// Append a zero-length flag NLA (`NLA_FLAG`).
+pub fn NlaWriter.write_flag(mut w: NlaWriter, kind: u16) {
+    w.buf.push_u16_le(NLA_HEADER_LEN.to_u16())
+    w.buf.push_u16_le(kind & NLA_TYPE_MASK)
+}
+
+pub fn NlaWriter.write_u8(mut w: NlaWriter, kind: u16, v: u8) {
+    w.buf.push_u16_le(5u16)
+    w.buf.push_u16_le(kind & NLA_TYPE_MASK)
+    w.buf.push_byte(v)
+    push_zeros_bytes(mut w.buf, 3u64)
+}
+
+pub fn NlaWriter.write_i8(mut w: NlaWriter, kind: u16, v: i8) {
+    w.write_u8(kind, v.to_u8())
+}
+
+pub fn NlaWriter.write_u16(mut w: NlaWriter, kind: u16, v: u16) {
+    w.buf.push_u16_le(6u16)
+    w.buf.push_u16_le(kind & NLA_TYPE_MASK)
+    w.buf.push_u16_le(v)
+    push_zeros_bytes(mut w.buf, 2u64)
+}
+
+/// Append a big-endian `u16` NLA with `NLA_F_NET_BYTEORDER` set.
+pub fn NlaWriter.write_u16_be(mut w: NlaWriter, kind: u16, v: u16) {
+    w.buf.push_u16_le(6u16)
+    w.buf.push_u16_le((kind & NLA_TYPE_MASK) | NLA_F_NET_BYTEORDER)
+    w.buf.push_u16_be(v)
+    push_zeros_bytes(mut w.buf, 2u64)
+}
+
+pub fn NlaWriter.write_u32(mut w: NlaWriter, kind: u16, v: u32) {
+    w.buf.push_u16_le(8u16)
+    w.buf.push_u16_le(kind & NLA_TYPE_MASK)
+    w.buf.push_u32_le(v)
+}
+
+/// Append a big-endian `u32` NLA with `NLA_F_NET_BYTEORDER` set.
+pub fn NlaWriter.write_u32_be(mut w: NlaWriter, kind: u16, v: u32) {
+    w.buf.push_u16_le(8u16)
+    w.buf.push_u16_le((kind & NLA_TYPE_MASK) | NLA_F_NET_BYTEORDER)
+    w.buf.push_u32_be(v)
+}
+
+pub fn NlaWriter.write_i32(mut w: NlaWriter, kind: u16, v: i32) {
+    w.write_u32(kind, v.to_u32())
+}
+
+pub fn NlaWriter.write_u64(mut w: NlaWriter, kind: u16, v: u64) {
+    w.buf.push_u16_le(12u16)
+    w.buf.push_u16_le(kind & NLA_TYPE_MASK)
+    w.buf.push_u64_le(v)
+}
+
+/// Append a big-endian `u64` NLA with `NLA_F_NET_BYTEORDER` set.
+pub fn NlaWriter.write_u64_be(mut w: NlaWriter, kind: u16, v: u64) {
+    w.buf.push_u16_le(12u16)
+    w.buf.push_u16_le((kind & NLA_TYPE_MASK) | NLA_F_NET_BYTEORDER)
+    w.buf.push_u64_be(v)
+}
+
+pub fn NlaWriter.write_i64(mut w: NlaWriter, kind: u16, v: i64) {
+    w.write_u64(kind, v.to_u64())
+}
+
+/// Append a NUL-terminated C-string NLA (`s` followed by a single `0x00` byte, 4-byte aligned).
+pub fn NlaWriter.write_cstr(mut w: NlaWriter, kind: u16, s: [u8]) fails { NetlinkError } {
+    let vlen: u64 = checked_add_u64(s.len(), 1u64)?
+    if vlen > NLA_MAX_VALUE_LEN {
+        fail .NlaTooLarge { length: vlen }
+    }
+    let raw_len: u64 = NLA_HEADER_LEN + vlen
+    w.buf.push_u16_le(raw_len.to_u16())
+    w.buf.push_u16_le(kind & NLA_TYPE_MASK)
+    w.buf.push_bytes(s)
+    w.buf.push_byte(0u8)
+    push_zeros_bytes(mut w.buf, nla_pad_len(raw_len))
+}
+
+/// Append a NUL-terminated UTF-8 `str` NLA.
+pub fn NlaWriter.write_str(mut w: NlaWriter, kind: u16, s: str) fails { NetlinkError } {
+    w.write_cstr(kind, s)?
+}
+
+pub fn NlaWriter.write_ipv4(mut w: NlaWriter, kind: u16, addr: Ipv4Addr) {
+    w.buf.push_u16_le(8u16)
+    w.buf.push_u16_le(kind & NLA_TYPE_MASK)
+    w.buf.push_bytes(addr.octets)
+}
+
+pub fn NlaWriter.write_ipv6(mut w: NlaWriter, kind: u16, addr: Ipv6Addr) {
+    w.buf.push_u16_le(20u16)
+    w.buf.push_u16_le(kind & NLA_TYPE_MASK)
+    w.buf.push_bytes(addr.octets)
+}
+
+pub fn NlaWriter.write_mac(mut w: NlaWriter, kind: u16, addr: MacAddr) {
+    w.buf.push_u16_le(10u16)
+    w.buf.push_u16_le(kind & NLA_TYPE_MASK)
+    w.buf.push_bytes(addr.octets)
+    push_zeros_bytes(mut w.buf, 2u64)
+}
+
+/// Begin a nested NLA container with `NLA_F_NESTED` set; pair with `end_nested`.
+pub fn NlaWriter.begin_nested(mut w: NlaWriter, kind: u16) fails { NetlinkError } {
+    if w.nest_depth >= MAX_NEST_DEPTH {
+        fail .NestingTooDeep { max_depth: MAX_NEST_DEPTH }
+    }
+    let start: u64 = w.buf.len()
+    w.nest_starts[w.nest_depth] = start
+    w.nest_depth += 1u64
+    w.buf.push_u16_le(0u16)
+    w.buf.push_u16_le((kind & NLA_TYPE_MASK) | NLA_F_NESTED)
+}
+
+/// Finish the innermost nested NLA, backpatching its `u16` wire length and padding to 4 bytes.
+pub fn NlaWriter.end_nested(mut w: NlaWriter) fails { NetlinkError } {
+    if w.nest_depth == 0u64 {
+        fail .NoOpenFrame
+    }
+    let depth: u64 = w.nest_depth - 1u64
+    let start: u64 = w.nest_starts[depth]
+    let total: u64 = w.buf.len() - start
+    if total > 65535u64 {
+        fail .NlaTooLarge { length: total - NLA_HEADER_LEN }
+    }
+    w.buf.put_u16_le(start, total.to_u16())
+    push_zeros_bytes(mut w.buf, nla_pad_len(total))
+    w.nest_depth = depth
+}
+
+// ---------------------------------------------------------------------------
+// Growable NetlinkWriter (over std.bytes.Bytes)
+// ---------------------------------------------------------------------------
+
+/// Canonical growable Netlink message stream writer over `std.bytes.Bytes`.
+///
+/// Supports streaming multi-message encoding via `begin_message` / `end_message`
+/// (backpatching `nlmsg_len` and appending 4-byte stream alignment padding),
+/// arbitrary nested NLA construction (`begin_nested` / `end_nested`), and
+/// high-level helpers (`write_noop`, `write_overrun`, `write_error`, `write_done`,
+/// `write_genl`, `write_rtnetlink`).
+pub struct NetlinkWriter {
+    priv buf: std.bytes.Bytes
+    priv msg_open: bool
+    priv msg_start: u64
+    priv nest_starts: [u64; 16]
+    priv nest_depth: u64
+}
+
+pub fn NetlinkWriter.new() -> NetlinkWriter {
+    NetlinkWriter.with_capacity(256u64)
+}
+
+pub fn NetlinkWriter.with_capacity(cap: u64) -> NetlinkWriter {
+    NetlinkWriter {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        msg_open: false,
+        msg_start: 0u64,
+        nest_starts: [0u64; 16],
+        nest_depth: 0u64,
+    }
+}
+
+@inline(always)
+pub fn NetlinkWriter.len(w: NetlinkWriter) -> u64 {
+    w.buf.len()
+}
+
+@inline(always)
+pub fn NetlinkWriter.as_bytes(w: NetlinkWriter) -> [u8] from { w } {
+    w.buf.view_of()
+}
+
+pub fn NetlinkWriter.clear(mut w: NetlinkWriter) {
+    w.buf.clear()
+    w.msg_open = false
+    w.msg_start = 0u64
+    w.nest_depth = 0u64
+}
+
+/// Consume `w` and return its encoded bytes; fails `.UnclosedFrame` if a message or nested NLA is open.
+pub fn NetlinkWriter.finish(move w: NetlinkWriter) -> Vec<u8> fails { NetlinkError } {
+    if w.msg_open || w.nest_depth != 0u64 {
+        fail .UnclosedFrame
+    }
+    match move w {
+        NetlinkWriter { buf, .. } => buf.into_vec(),
+    }
+}
+
+/// Begin a new Netlink message, reserving its 16-byte `nlmsghdr`; pair with `end_message`.
+pub fn NetlinkWriter.begin_message(
+    mut w: NetlinkWriter,
+    message_type: u16,
+    flags: u16,
+    sequence_number: u32,
+    port_number: u32,
+) fails { NetlinkError } {
+    if w.msg_open {
+        fail .MessageAlreadyOpen
+    }
+    w.msg_start = w.buf.len()
+    w.msg_open = true
+    w.buf.push_u32_le(0u32)
+    w.buf.push_u16_le(message_type)
+    w.buf.push_u16_le(flags)
+    w.buf.push_u32_le(sequence_number)
+    w.buf.push_u32_le(port_number)
+}
+
+/// Finish the open Netlink message, backpatching `nlmsg_len` and appending 4-byte stream padding.
+pub fn NetlinkWriter.end_message(mut w: NetlinkWriter) fails { NetlinkError } {
+    if !w.msg_open {
+        fail .NoOpenFrame
+    }
+    if w.nest_depth != 0u64 {
+        fail .UnclosedFrame
+    }
+    let total: u64 = w.buf.len() - w.msg_start
+    if total > std.u32.MAX.to_u64() {
+        fail .MessageTooLarge { length: total }
+    }
+    w.buf.put_u32_le(w.msg_start, total.to_u32())
+    push_zeros_bytes(mut w.buf, nlmsg_pad_len(total))
+    w.msg_open = false
+}
+
+/// Finish the open Netlink message without trailing stream alignment padding (single-message exact wire form).
+pub fn NetlinkWriter.end_message_unpadded(mut w: NetlinkWriter) fails { NetlinkError } {
+    if !w.msg_open {
+        fail .NoOpenFrame
+    }
+    if w.nest_depth != 0u64 {
+        fail .UnclosedFrame
+    }
+    let total: u64 = w.buf.len() - w.msg_start
+    if total > std.u32.MAX.to_u64() {
+        fail .MessageTooLarge { length: total }
+    }
+    w.buf.put_u32_le(w.msg_start, total.to_u32())
+    w.msg_open = false
+}
+
+/// Append raw payload bytes inside an open message.
+pub fn NetlinkWriter.write_bytes(mut w: NetlinkWriter, data: [u8]) {
+    w.buf.push_bytes(data)
+}
+
+/// Append a raw NLA inside an open message.
+pub fn NetlinkWriter.write_nla_raw(
+    mut w: NetlinkWriter,
+    nla_type_raw: u16,
+    value: [u8],
+) fails { NetlinkError } {
+    push_nla_to_bytes(mut w.buf, nla_type_raw, value)?
+}
+
+pub fn NetlinkWriter.write_nla_attr(
+    mut w: NetlinkWriter,
+    kind: u16,
+    value: [u8],
+) fails { NetlinkError } {
+    push_nla_to_bytes(mut w.buf, kind & NLA_TYPE_MASK, value)?
+}
+
+pub fn NetlinkWriter.write_nla_flag(mut w: NetlinkWriter, kind: u16) {
+    w.buf.push_u16_le(NLA_HEADER_LEN.to_u16())
+    w.buf.push_u16_le(kind & NLA_TYPE_MASK)
+}
+
+pub fn NetlinkWriter.write_nla_u8(mut w: NetlinkWriter, kind: u16, v: u8) {
+    w.buf.push_u16_le(5u16)
+    w.buf.push_u16_le(kind & NLA_TYPE_MASK)
+    w.buf.push_byte(v)
+    push_zeros_bytes(mut w.buf, 3u64)
+}
+
+pub fn NetlinkWriter.write_nla_u16(mut w: NetlinkWriter, kind: u16, v: u16) {
+    w.buf.push_u16_le(6u16)
+    w.buf.push_u16_le(kind & NLA_TYPE_MASK)
+    w.buf.push_u16_le(v)
+    push_zeros_bytes(mut w.buf, 2u64)
+}
+
+pub fn NetlinkWriter.write_nla_u16_be(mut w: NetlinkWriter, kind: u16, v: u16) {
+    w.buf.push_u16_le(6u16)
+    w.buf.push_u16_le((kind & NLA_TYPE_MASK) | NLA_F_NET_BYTEORDER)
+    w.buf.push_u16_be(v)
+    push_zeros_bytes(mut w.buf, 2u64)
+}
+
+pub fn NetlinkWriter.write_nla_u32(mut w: NetlinkWriter, kind: u16, v: u32) {
+    w.buf.push_u16_le(8u16)
+    w.buf.push_u16_le(kind & NLA_TYPE_MASK)
+    w.buf.push_u32_le(v)
+}
+
+pub fn NetlinkWriter.write_nla_u32_be(mut w: NetlinkWriter, kind: u16, v: u32) {
+    w.buf.push_u16_le(8u16)
+    w.buf.push_u16_le((kind & NLA_TYPE_MASK) | NLA_F_NET_BYTEORDER)
+    w.buf.push_u32_be(v)
+}
+
+pub fn NetlinkWriter.write_nla_i32(mut w: NetlinkWriter, kind: u16, v: i32) {
+    w.write_nla_u32(kind, v.to_u32())
+}
+
+pub fn NetlinkWriter.write_nla_u64(mut w: NetlinkWriter, kind: u16, v: u64) {
+    w.buf.push_u16_le(12u16)
+    w.buf.push_u16_le(kind & NLA_TYPE_MASK)
+    w.buf.push_u64_le(v)
+}
+
+pub fn NetlinkWriter.write_nla_u64_be(mut w: NetlinkWriter, kind: u16, v: u64) {
+    w.buf.push_u16_le(12u16)
+    w.buf.push_u16_le((kind & NLA_TYPE_MASK) | NLA_F_NET_BYTEORDER)
+    w.buf.push_u64_be(v)
+}
+
+pub fn NetlinkWriter.write_nla_cstr(mut w: NetlinkWriter, kind: u16, s: [u8]) fails { NetlinkError } {
+    let vlen: u64 = checked_add_u64(s.len(), 1u64)?
+    if vlen > NLA_MAX_VALUE_LEN {
+        fail .NlaTooLarge { length: vlen }
+    }
+    let raw_len: u64 = NLA_HEADER_LEN + vlen
+    w.buf.push_u16_le(raw_len.to_u16())
+    w.buf.push_u16_le(kind & NLA_TYPE_MASK)
+    w.buf.push_bytes(s)
+    w.buf.push_byte(0u8)
+    push_zeros_bytes(mut w.buf, nla_pad_len(raw_len))
+}
+
+pub fn NetlinkWriter.write_nla_str(mut w: NetlinkWriter, kind: u16, s: str) fails { NetlinkError } {
+    w.write_nla_cstr(kind, s)?
+}
+
+pub fn NetlinkWriter.write_nla_ipv4(mut w: NetlinkWriter, kind: u16, addr: Ipv4Addr) {
+    w.buf.push_u16_le(8u16)
+    w.buf.push_u16_le(kind & NLA_TYPE_MASK)
+    w.buf.push_bytes(addr.octets)
+}
+
+pub fn NetlinkWriter.write_nla_ipv6(mut w: NetlinkWriter, kind: u16, addr: Ipv6Addr) {
+    w.buf.push_u16_le(20u16)
+    w.buf.push_u16_le(kind & NLA_TYPE_MASK)
+    w.buf.push_bytes(addr.octets)
+}
+
+pub fn NetlinkWriter.write_nla_mac(mut w: NetlinkWriter, kind: u16, addr: MacAddr) {
+    w.buf.push_u16_le(10u16)
+    w.buf.push_u16_le(kind & NLA_TYPE_MASK)
+    w.buf.push_bytes(addr.octets)
+    push_zeros_bytes(mut w.buf, 2u64)
+}
+
+/// Begin a nested NLA inside the currently open message.
+pub fn NetlinkWriter.begin_nested(mut w: NetlinkWriter, kind: u16) fails { NetlinkError } {
+    if w.nest_depth >= MAX_NEST_DEPTH {
+        fail .NestingTooDeep { max_depth: MAX_NEST_DEPTH }
+    }
+    let start: u64 = w.buf.len()
+    w.nest_starts[w.nest_depth] = start
+    w.nest_depth += 1u64
+    w.buf.push_u16_le(0u16)
+    w.buf.push_u16_le((kind & NLA_TYPE_MASK) | NLA_F_NESTED)
+}
+
+/// End the innermost nested NLA, backpatching its `u16` length and padding to 4 bytes.
+pub fn NetlinkWriter.end_nested(mut w: NetlinkWriter) fails { NetlinkError } {
+    if w.nest_depth == 0u64 {
+        fail .NoOpenFrame
+    }
+    let depth: u64 = w.nest_depth - 1u64
+    let start: u64 = w.nest_starts[depth]
+    let total: u64 = w.buf.len() - start
+    if total > 65535u64 {
+        fail .NlaTooLarge { length: total - NLA_HEADER_LEN }
+    }
+    w.buf.put_u16_le(start, total.to_u16())
+    push_zeros_bytes(mut w.buf, nla_pad_len(total))
+    w.nest_depth = depth
+}
+
+// High-level message helpers on NetlinkWriter
+
+/// Emit an `NLMSG_NOOP` message.
+pub fn NetlinkWriter.write_noop(
+    mut w: NetlinkWriter,
+    flags: u16,
+    sequence_number: u32,
+    port_number: u32,
+) fails { NetlinkError } {
+    w.begin_message(NLMSG_NOOP, flags, sequence_number, port_number)?
+    w.end_message()?
+}
+
+/// Emit an `NLMSG_OVERRUN` message with arbitrary payload bytes (4-byte padded in stream).
+pub fn NetlinkWriter.write_overrun(
+    mut w: NetlinkWriter,
+    flags: u16,
+    sequence_number: u32,
+    port_number: u32,
+    data: [u8],
+) fails { NetlinkError } {
+    w.begin_message(NLMSG_OVERRUN, flags, sequence_number, port_number)?
+    w.buf.push_bytes(data)
+    w.end_message()?
+}
+
+/// Emit an `NLMSG_ERROR` (ACK when `code == 0`, negative errno otherwise).
+///
+/// When `ext_ack_nlas` is non-empty:
+/// - validates `orig_request` contains at least the 16-byte embedded Netlink header,
+/// - pads `orig_request` to a 4-byte boundary before `ext_ack_nlas`,
+/// - automatically sets `NLM_F_ACK_TLVS` in the emitted header flags.
+pub fn NetlinkWriter.write_error(
+    mut w: NetlinkWriter,
+    flags: u16,
+    sequence_number: u32,
+    port_number: u32,
+    code: i32,
+    orig_request: [u8],
+    ext_ack_nlas: [u8],
+) fails { NetlinkError } {
+    let has_ext: bool = ext_ack_nlas.len() > 0u64
+    let eff_flags: u16 = if has_ext { flags | NLM_F_ACK_TLVS } else { flags }
+    if has_ext {
+        if orig_request.len() < NETLINK_HEADER_LEN {
+            fail .InvalidInput
+        }
+        let embedded_len: u64 = std.bytes.load_u32_le(orig_request, 0u64).to_u64()
+        if embedded_len < NETLINK_HEADER_LEN {
+            fail .InvalidInput
+        }
+        let capped: bool = (eff_flags & NLM_F_CAPPED) != 0u16
+        if capped {
+            if orig_request.len() != NETLINK_HEADER_LEN {
+                fail .InvalidInput
+            }
+        } else {
+            if orig_request.len() != embedded_len {
+                fail .InvalidInput
+            }
+        }
+    }
+    w.begin_message(NLMSG_ERROR, eff_flags, sequence_number, port_number)?
+    w.buf.push_u32_le(code.to_u32())
+    w.buf.push_bytes(orig_request)
+    if has_ext {
+        push_zeros_bytes(mut w.buf, nlmsg_pad_len(orig_request.len()))
+        w.buf.push_bytes(ext_ack_nlas)
+    }
+    w.end_message()?
+}
+
+/// Emit an `NLMSG_DONE` multipart terminator.
+///
+/// Sets `NLM_F_MULTI` automatically (and `NLM_F_ACK_TLVS` if `ext_ack_nlas` is non-empty).
+/// Pass `code = .None` with empty `ext_ack_nlas` for a zero-sized `NLMSG_DONE`.
+pub fn NetlinkWriter.write_done(
+    mut w: NetlinkWriter,
+    flags: u16,
+    sequence_number: u32,
+    port_number: u32,
+    code: Option<i32>,
+    ext_ack_nlas: [u8],
+) fails { NetlinkError } {
+    let has_ext: bool = ext_ack_nlas.len() > 0u64
+    if code is .None && has_ext {
+        fail .InvalidInput
+    }
+    let eff_flags: u16 = flags | NLM_F_MULTI | (if has_ext { NLM_F_ACK_TLVS } else { 0u16 })
+    w.begin_message(NLMSG_DONE, eff_flags, sequence_number, port_number)?
+    if code is .Some(c) {
+        w.buf.push_u32_le(c.to_u32())
+    }
+    if has_ext {
+        w.buf.push_bytes(ext_ack_nlas)
+    }
+    w.end_message()?
+}
+
+/// Emit a complete Generic Netlink message (`nlmsghdr` + 4B `genlmsghdr` + pre-encoded `nlas`).
+pub fn NetlinkWriter.write_genl(
+    mut w: NetlinkWriter,
+    family_id: u16,
+    flags: u16,
+    sequence_number: u32,
+    port_number: u32,
+    genl: GenlHeader,
+    nlas: [u8],
+) fails { NetlinkError } {
+    w.begin_message(family_id, flags, sequence_number, port_number)?
+    push_genl_to_bytes(mut w.buf, genl)
+    w.buf.push_bytes(nlas)
+    w.end_message()?
+}
+
+/// Begin a Generic Netlink message so callers can stream NLAs directly into `w`; pair with `end_message`.
+pub fn NetlinkWriter.begin_genl(
+    mut w: NetlinkWriter,
+    family_id: u16,
+    flags: u16,
+    sequence_number: u32,
+    port_number: u32,
+    genl: GenlHeader,
+) fails { NetlinkError } {
+    w.begin_message(family_id, flags, sequence_number, port_number)?
+    push_genl_to_bytes(mut w.buf, genl)
+}
+
+/// Emit a complete Route Netlink message (`nlmsghdr` + `RtnetlinkHeader` + pre-encoded `nlas`).
+pub fn NetlinkWriter.write_rtnetlink(
+    mut w: NetlinkWriter,
+    message_type: u16,
+    flags: u16,
+    sequence_number: u32,
+    port_number: u32,
+    rt_hdr: RtnetlinkHeader,
+    nlas: [u8],
+) fails { NetlinkError } {
+    w.begin_message(message_type, flags, sequence_number, port_number)?
+    push_rtnetlink_to_bytes(mut w.buf, rt_hdr)
+    w.buf.push_bytes(nlas)
+    w.end_message()?
+}
+
+/// Begin a Route Netlink message (`IfInfo`, `IfAddr`, `Route`, or `Neighbour`) for inline NLA streaming.
+pub fn NetlinkWriter.begin_rtnetlink(
+    mut w: NetlinkWriter,
+    message_type: u16,
+    flags: u16,
+    sequence_number: u32,
+    port_number: u32,
+    rt_hdr: RtnetlinkHeader,
+) fails { NetlinkError } {
+    w.begin_message(message_type, flags, sequence_number, port_number)?
+    push_rtnetlink_to_bytes(mut w.buf, rt_hdr)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Fixed-Slice Writers (over caller-owned `mut [u8]`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation NLA writer cursor writing directly into a caller-supplied `mut [u8]`.
+///
+/// Performs **0 heap allocations** (uses a fixed 16-level stack for `begin_nested` / `end_nested`).
+pub struct SliceNlaWriter {
+    priv pos: u64
+    priv nest_starts: [u64; 16]
+    priv nest_depth: u64
+}
+
+@inline(always)
+pub fn SliceNlaWriter.new() -> SliceNlaWriter {
+    SliceNlaWriter {
+        pos: 0u64,
+        nest_starts: [0u64; 16],
+        nest_depth: 0u64,
+    }
+}
+
+@inline(always)
+pub fn SliceNlaWriter.written_len(w: SliceNlaWriter) -> u64 {
+    w.pos
+}
+
+@inline(always)
+pub fn SliceNlaWriter.depth(w: SliceNlaWriter) -> u64 {
+    w.nest_depth
+}
+
+pub fn SliceNlaWriter.write_raw(
+    mut w: SliceNlaWriter,
+    mut dst: [u8],
+    nla_type_raw: u16,
+    value: [u8],
+) fails { NetlinkError } {
+    let vlen: u64 = value.len()
+    if vlen > NLA_MAX_VALUE_LEN {
+        fail .NlaTooLarge { length: vlen }
+    }
+    let raw_len: u64 = NLA_HEADER_LEN + vlen
+    let pad: u64 = nla_pad_len(raw_len)
+    let end: u64 = slice_reserve(dst.len(), w.pos, raw_len + pad)?
+    std.bytes.store_u16_le_slice(mut dst, w.pos, raw_len.to_u16())
+    std.bytes.store_u16_le_slice(mut dst, w.pos + 2u64, nla_type_raw)
+    slice_copy(mut dst, w.pos + NLA_HEADER_LEN, value)
+    slice_zero(mut dst, w.pos + raw_len, pad)
+    w.pos = end
+}
+
+pub fn SliceNlaWriter.write_u8(
+    mut w: SliceNlaWriter,
+    mut dst: [u8],
+    kind: u16,
+    v: u8,
+) fails { NetlinkError } {
+    let end: u64 = slice_reserve(dst.len(), w.pos, 8u64)?
+    std.bytes.store_u16_le_slice(mut dst, w.pos, 5u16)
+    std.bytes.store_u16_le_slice(mut dst, w.pos + 2u64, kind & NLA_TYPE_MASK)
+    dst[w.pos + 4u64] = v
+    slice_zero(mut dst, w.pos + 5u64, 3u64)
+    w.pos = end
+}
+
+pub fn SliceNlaWriter.write_u16(
+    mut w: SliceNlaWriter,
+    mut dst: [u8],
+    kind: u16,
+    v: u16,
+) fails { NetlinkError } {
+    let end: u64 = slice_reserve(dst.len(), w.pos, 8u64)?
+    std.bytes.store_u16_le_slice(mut dst, w.pos, 6u16)
+    std.bytes.store_u16_le_slice(mut dst, w.pos + 2u64, kind & NLA_TYPE_MASK)
+    std.bytes.store_u16_le_slice(mut dst, w.pos + 4u64, v)
+    slice_zero(mut dst, w.pos + 6u64, 2u64)
+    w.pos = end
+}
+
+pub fn SliceNlaWriter.write_u32(
+    mut w: SliceNlaWriter,
+    mut dst: [u8],
+    kind: u16,
+    v: u32,
+) fails { NetlinkError } {
+    let end: u64 = slice_reserve(dst.len(), w.pos, 8u64)?
+    std.bytes.store_u16_le_slice(mut dst, w.pos, 8u16)
+    std.bytes.store_u16_le_slice(mut dst, w.pos + 2u64, kind & NLA_TYPE_MASK)
+    std.bytes.store_u32_le_slice(mut dst, w.pos + 4u64, v)
+    w.pos = end
+}
+
+pub fn SliceNlaWriter.write_u32_be(
+    mut w: SliceNlaWriter,
+    mut dst: [u8],
+    kind: u16,
+    v: u32,
+) fails { NetlinkError } {
+    let end: u64 = slice_reserve(dst.len(), w.pos, 8u64)?
+    std.bytes.store_u16_le_slice(mut dst, w.pos, 8u16)
+    std.bytes.store_u16_le_slice(mut dst, w.pos + 2u64, (kind & NLA_TYPE_MASK) | NLA_F_NET_BYTEORDER)
+    std.bytes.store_u32_le_slice(mut dst, w.pos + 4u64, v.swap_bytes())
+    w.pos = end
+}
+
+pub fn SliceNlaWriter.write_cstr(
+    mut w: SliceNlaWriter,
+    mut dst: [u8],
+    kind: u16,
+    s: [u8],
+) fails { NetlinkError } {
+    let vlen: u64 = checked_add_u64(s.len(), 1u64)?
+    if vlen > NLA_MAX_VALUE_LEN {
+        fail .NlaTooLarge { length: vlen }
+    }
+    let raw_len: u64 = NLA_HEADER_LEN + vlen
+    let pad: u64 = nla_pad_len(raw_len)
+    let end: u64 = slice_reserve(dst.len(), w.pos, raw_len + pad)?
+    std.bytes.store_u16_le_slice(mut dst, w.pos, raw_len.to_u16())
+    std.bytes.store_u16_le_slice(mut dst, w.pos + 2u64, kind & NLA_TYPE_MASK)
+    slice_copy(mut dst, w.pos + NLA_HEADER_LEN, s)
+    dst[w.pos + NLA_HEADER_LEN + s.len()] = 0u8
+    slice_zero(mut dst, w.pos + raw_len, pad)
+    w.pos = end
+}
+
+pub fn SliceNlaWriter.begin_nested(
+    mut w: SliceNlaWriter,
+    mut dst: [u8],
+    kind: u16,
+) fails { NetlinkError } {
+    if w.nest_depth >= MAX_NEST_DEPTH {
+        fail .NestingTooDeep { max_depth: MAX_NEST_DEPTH }
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, NLA_HEADER_LEN)?
+    w.nest_starts[w.nest_depth] = w.pos
+    w.nest_depth += 1u64
+    std.bytes.store_u16_le_slice(mut dst, w.pos, 0u16)
+    std.bytes.store_u16_le_slice(mut dst, w.pos + 2u64, (kind & NLA_TYPE_MASK) | NLA_F_NESTED)
+    w.pos = end
+}
+
+pub fn SliceNlaWriter.end_nested(mut w: SliceNlaWriter, mut dst: [u8]) fails { NetlinkError } {
+    if w.nest_depth == 0u64 {
+        fail .NoOpenFrame
+    }
+    let depth: u64 = w.nest_depth - 1u64
+    let start: u64 = w.nest_starts[depth]
+    let total: u64 = w.pos - start
+    if total > 65535u64 {
+        fail .NlaTooLarge { length: total - NLA_HEADER_LEN }
+    }
+    let pad: u64 = nla_pad_len(total)
+    let end: u64 = slice_reserve(dst.len(), w.pos, pad)?
+    std.bytes.store_u16_le_slice(mut dst, start, total.to_u16())
+    slice_zero(mut dst, w.pos, pad)
+    w.pos = end
+    w.nest_depth = depth
+}
+
+/// Zero-allocation Netlink message stream writer directly into a caller-supplied `mut [u8]`.
+///
+/// Performs **0 heap allocations** across `begin_message`, nested NLAs, subsystem headers, and `end_message`.
+pub struct SliceNetlinkWriter {
+    priv pos: u64
+    priv msg_open: bool
+    priv msg_start: u64
+    priv nest_starts: [u64; 16]
+    priv nest_depth: u64
+}
+
+@inline(always)
+pub fn SliceNetlinkWriter.new() -> SliceNetlinkWriter {
+    SliceNetlinkWriter {
+        pos: 0u64,
+        msg_open: false,
+        msg_start: 0u64,
+        nest_starts: [0u64; 16],
+        nest_depth: 0u64,
+    }
+}
+
+@inline(always)
+pub fn SliceNetlinkWriter.written_len(w: SliceNetlinkWriter) -> u64 {
+    w.pos
+}
+
+pub fn SliceNetlinkWriter.begin_message(
+    mut w: SliceNetlinkWriter,
+    mut dst: [u8],
+    message_type: u16,
+    flags: u16,
+    sequence_number: u32,
+    port_number: u32,
+) fails { NetlinkError } {
+    if w.msg_open {
+        fail .MessageAlreadyOpen
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, NETLINK_HEADER_LEN)?
+    w.msg_start = w.pos
+    w.msg_open = true
+    std.bytes.store_u32_le_slice(mut dst, w.pos, 0u32)
+    std.bytes.store_u16_le_slice(mut dst, w.pos + 4u64, message_type)
+    std.bytes.store_u16_le_slice(mut dst, w.pos + 6u64, flags)
+    std.bytes.store_u32_le_slice(mut dst, w.pos + 8u64, sequence_number)
+    std.bytes.store_u32_le_slice(mut dst, w.pos + 12u64, port_number)
+    w.pos = end
+}
+
+pub fn SliceNetlinkWriter.end_message(
+    mut w: SliceNetlinkWriter,
+    mut dst: [u8],
+) fails { NetlinkError } {
+    if !w.msg_open {
+        fail .NoOpenFrame
+    }
+    if w.nest_depth != 0u64 {
+        fail .UnclosedFrame
+    }
+    let total: u64 = w.pos - w.msg_start
+    if total > std.u32.MAX.to_u64() {
+        fail .MessageTooLarge { length: total }
+    }
+    let pad: u64 = nlmsg_pad_len(total)
+    let end: u64 = slice_reserve(dst.len(), w.pos, pad)?
+    std.bytes.store_u32_le_slice(mut dst, w.msg_start, total.to_u32())
+    slice_zero(mut dst, w.pos, pad)
+    w.pos = end
+    w.msg_open = false
+}
+
+pub fn SliceNetlinkWriter.write_bytes(
+    mut w: SliceNetlinkWriter,
+    mut dst: [u8],
+    data: [u8],
+) fails { NetlinkError } {
+    let end: u64 = slice_reserve(dst.len(), w.pos, data.len())?
+    slice_copy(mut dst, w.pos, data)
+    w.pos = end
+}
+
+pub fn SliceNetlinkWriter.write_nla_raw(
+    mut w: SliceNetlinkWriter,
+    mut dst: [u8],
+    nla_type_raw: u16,
+    value: [u8],
+) fails { NetlinkError } {
+    let vlen: u64 = value.len()
+    if vlen > NLA_MAX_VALUE_LEN {
+        fail .NlaTooLarge { length: vlen }
+    }
+    let raw_len: u64 = NLA_HEADER_LEN + vlen
+    let pad: u64 = nla_pad_len(raw_len)
+    let end: u64 = slice_reserve(dst.len(), w.pos, raw_len + pad)?
+    std.bytes.store_u16_le_slice(mut dst, w.pos, raw_len.to_u16())
+    std.bytes.store_u16_le_slice(mut dst, w.pos + 2u64, nla_type_raw)
+    slice_copy(mut dst, w.pos + NLA_HEADER_LEN, value)
+    slice_zero(mut dst, w.pos + raw_len, pad)
+    w.pos = end
+}
+
+pub fn SliceNetlinkWriter.write_nla_u32(
+    mut w: SliceNetlinkWriter,
+    mut dst: [u8],
+    kind: u16,
+    v: u32,
+) fails { NetlinkError } {
+    let end: u64 = slice_reserve(dst.len(), w.pos, 8u64)?
+    std.bytes.store_u16_le_slice(mut dst, w.pos, 8u16)
+    std.bytes.store_u16_le_slice(mut dst, w.pos + 2u64, kind & NLA_TYPE_MASK)
+    std.bytes.store_u32_le_slice(mut dst, w.pos + 4u64, v)
+    w.pos = end
+}
+
+pub fn SliceNetlinkWriter.write_nla_cstr(
+    mut w: SliceNetlinkWriter,
+    mut dst: [u8],
+    kind: u16,
+    s: [u8],
+) fails { NetlinkError } {
+    let vlen: u64 = checked_add_u64(s.len(), 1u64)?
+    if vlen > NLA_MAX_VALUE_LEN {
+        fail .NlaTooLarge { length: vlen }
+    }
+    let raw_len: u64 = NLA_HEADER_LEN + vlen
+    let pad: u64 = nla_pad_len(raw_len)
+    let end: u64 = slice_reserve(dst.len(), w.pos, raw_len + pad)?
+    std.bytes.store_u16_le_slice(mut dst, w.pos, raw_len.to_u16())
+    std.bytes.store_u16_le_slice(mut dst, w.pos + 2u64, kind & NLA_TYPE_MASK)
+    slice_copy(mut dst, w.pos + NLA_HEADER_LEN, s)
+    dst[w.pos + NLA_HEADER_LEN + s.len()] = 0u8
+    slice_zero(mut dst, w.pos + raw_len, pad)
+    w.pos = end
+}
+
+pub fn SliceNetlinkWriter.begin_nested(
+    mut w: SliceNetlinkWriter,
+    mut dst: [u8],
+    kind: u16,
+) fails { NetlinkError } {
+    if w.nest_depth >= MAX_NEST_DEPTH {
+        fail .NestingTooDeep { max_depth: MAX_NEST_DEPTH }
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, NLA_HEADER_LEN)?
+    w.nest_starts[w.nest_depth] = w.pos
+    w.nest_depth += 1u64
+    std.bytes.store_u16_le_slice(mut dst, w.pos, 0u16)
+    std.bytes.store_u16_le_slice(mut dst, w.pos + 2u64, (kind & NLA_TYPE_MASK) | NLA_F_NESTED)
+    w.pos = end
+}
+
+pub fn SliceNetlinkWriter.end_nested(
+    mut w: SliceNetlinkWriter,
+    mut dst: [u8],
+) fails { NetlinkError } {
+    if w.nest_depth == 0u64 {
+        fail .NoOpenFrame
+    }
+    let depth: u64 = w.nest_depth - 1u64
+    let start: u64 = w.nest_starts[depth]
+    let total: u64 = w.pos - start
+    if total > 65535u64 {
+        fail .NlaTooLarge { length: total - NLA_HEADER_LEN }
+    }
+    let pad: u64 = nla_pad_len(total)
+    let end: u64 = slice_reserve(dst.len(), w.pos, pad)?
+    std.bytes.store_u16_le_slice(mut dst, start, total.to_u16())
+    slice_zero(mut dst, w.pos, pad)
+    w.pos = end
+    w.nest_depth = depth
+}
+
+/// Emit a Generic Netlink message directly into `dst` with 0 heap allocations.
+pub fn SliceNetlinkWriter.write_genl(
+    mut w: SliceNetlinkWriter,
+    mut dst: [u8],
+    family_id: u16,
+    flags: u16,
+    sequence_number: u32,
+    port_number: u32,
+    genl: GenlHeader,
+    nlas: [u8],
+) fails { NetlinkError } {
+    w.begin_message(mut dst, family_id, flags, sequence_number, port_number)?
+    let hdr_end: u64 = slice_reserve(dst.len(), w.pos, GENL_HEADER_LEN)?
+    genl.write_into(mut dst[w.pos..hdr_end])?
+    w.pos = hdr_end
+    w.write_bytes(mut dst, nlas)?
+    w.end_message(mut dst)?
+}
+
+/// Emit a Route Netlink message directly into `dst` with 0 heap allocations.
+pub fn SliceNetlinkWriter.write_rtnetlink(
+    mut w: SliceNetlinkWriter,
+    mut dst: [u8],
+    message_type: u16,
+    flags: u16,
+    sequence_number: u32,
+    port_number: u32,
+    rt_hdr: RtnetlinkHeader,
+    nlas: [u8],
+) fails { NetlinkError } {
+    w.begin_message(mut dst, message_type, flags, sequence_number, port_number)?
+    let hdr_len: u64 = rt_hdr.encoded_len()
+    let hdr_end: u64 = slice_reserve(dst.len(), w.pos, hdr_len)?
+    rt_hdr.write_into(mut dst[w.pos..hdr_end])?
+    w.pos = hdr_end
+    w.write_bytes(mut dst, nlas)?
+    w.end_message(mut dst)?
+}
+
+/// Emit an `NLMSG_DONE` message directly into `dst` with 0 heap allocations.
+pub fn SliceNetlinkWriter.write_done(
+    mut w: SliceNetlinkWriter,
+    mut dst: [u8],
+    flags: u16,
+    sequence_number: u32,
+    port_number: u32,
+    code: Option<i32>,
+    ext_ack_nlas: [u8],
+) fails { NetlinkError } {
+    let has_ext: bool = ext_ack_nlas.len() > 0u64
+    if code is .None && has_ext {
+        fail .InvalidInput
+    }
+    let eff_flags: u16 = flags | NLM_F_MULTI | (if has_ext { NLM_F_ACK_TLVS } else { 0u16 })
+    w.begin_message(mut dst, NLMSG_DONE, eff_flags, sequence_number, port_number)?
+    if code is .Some(c) {
+        let c_end: u64 = slice_reserve(dst.len(), w.pos, 4u64)?
+        std.bytes.store_u32_le_slice(mut dst, w.pos, c.to_u32())
+        w.pos = c_end
+    }
+    if has_ext {
+        w.write_bytes(mut dst, ext_ack_nlas)?
+    }
+    w.end_message(mut dst)?
+}
+
+/// Emit an `NLMSG_ERROR` message directly into `dst` with 0 heap allocations.
+pub fn SliceNetlinkWriter.write_error(
+    mut w: SliceNetlinkWriter,
+    mut dst: [u8],
+    flags: u16,
+    sequence_number: u32,
+    port_number: u32,
+    code: i32,
+    orig_request: [u8],
+    ext_ack_nlas: [u8],
+) fails { NetlinkError } {
+    let has_ext: bool = ext_ack_nlas.len() > 0u64
+    let eff_flags: u16 = if has_ext { flags | NLM_F_ACK_TLVS } else { flags }
+    if has_ext {
+        if orig_request.len() < NETLINK_HEADER_LEN {
+            fail .InvalidInput
+        }
+        let embedded_len: u64 = std.bytes.load_u32_le(orig_request, 0u64).to_u64()
+        if embedded_len < NETLINK_HEADER_LEN {
+            fail .InvalidInput
+        }
+        let capped: bool = (eff_flags & NLM_F_CAPPED) != 0u16
+        if capped {
+            if orig_request.len() != NETLINK_HEADER_LEN {
+                fail .InvalidInput
+            }
+        } else {
+            if orig_request.len() != embedded_len {
+                fail .InvalidInput
+            }
+        }
+    }
+    w.begin_message(mut dst, NLMSG_ERROR, eff_flags, sequence_number, port_number)?
+    let c_end: u64 = slice_reserve(dst.len(), w.pos, 4u64)?
+    std.bytes.store_u32_le_slice(mut dst, w.pos, code.to_u32())
+    w.pos = c_end
+    w.write_bytes(mut dst, orig_request)?
+    if has_ext {
+        let pad: u64 = nlmsg_pad_len(orig_request.len())
+        let p_end: u64 = slice_reserve(dst.len(), w.pos, pad)?
+        slice_zero(mut dst, w.pos, pad)
+        w.pos = p_end
+        w.write_bytes(mut dst, ext_ack_nlas)?
+    }
+    w.end_message(mut dst)?
+}

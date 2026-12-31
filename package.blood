@@ -1,0 +1,16 @@
+/// Pure Blood zero-allocation binary codec for the Linux Kernel Netlink protocol
+/// (RFC 3549): 16-byte `NetlinkHeader` (`nlmsghdr`), `NLM_F_*` flags, control messages
+/// (`NLMSG_NOOP`, `NLMSG_ERROR` with ACK/errno & extended ACK TLVs, `NLMSG_DONE`,
+/// `NLMSG_OVERRUN`), 4-byte-aligned Netlink Attributes (`nlattr` / NLA) with recursive
+/// `NLA_F_NESTED` & `NLA_F_NET_BYTEORDER` traversal, Generic Netlink (`genlmsghdr`),
+/// Route Netlink (`ifinfomsg`, `ifaddrmsg`, `rtmsg`, `ndmsg`), zero-alloc streaming
+/// iterators (`NetlinkMessageIter`, `NlaIter`), and canonical backpatching writers
+/// over `std.bytes.Bytes` and `mut [u8]`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "netlink_wire"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

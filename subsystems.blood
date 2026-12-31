@@ -1,0 +1,452 @@
+/// Zero-allocation Linux Netlink subsystem headers and direct NLA slicing:
+/// - **Generic Netlink:** `GenlHeader` (`struct genlmsghdr`, 4 bytes) + `GenlMessageView`
+/// - **Route Netlink (`rtnetlink`):**
+///   - `IfInfoHeader` (`struct ifinfomsg`, 16 bytes) + `IfInfoMessageView`
+///   - `IfAddrHeader` (`struct ifaddrmsg`, 8 bytes) + `IfAddrMessageView`
+///   - `RouteHeader` (`struct rtmsg`, 12 bytes) + `RouteMessageView`
+///   - `NeighbourHeader` (`struct ndmsg`, 12 bytes) + `NeighbourMessageView`
+namespace netlink_wire
+
+// ---------------------------------------------------------------------------
+// Generic Netlink (`struct genlmsghdr`, 4 bytes)
+// ---------------------------------------------------------------------------
+
+/// 4-byte Generic Netlink header (`linux/genetlink.h`: `struct genlmsghdr`).
+@derive(Copy, Eq, Show)
+pub struct GenlHeader {
+    pub cmd: u8
+    pub version: u8
+    pub reserved: u16
+}
+
+@inline(always)
+pub fn GenlHeader.new(cmd: u8, version: u8) -> GenlHeader {
+    GenlHeader { cmd, version, reserved: 0u16 }
+}
+
+@inline(always)
+pub fn GenlHeader.parse(buf: [u8]) -> GenlHeader fails { NetlinkError } {
+    if buf.len() < GENL_HEADER_LEN {
+        fail .InvalidSubsystemHeader { expected: GENL_HEADER_LEN, actual: buf.len() }
+    }
+    GenlHeader {
+        cmd: buf[0u64],
+        version: buf[1u64],
+        reserved: std.bytes.load_u16_le(buf, 2u64),
+    }
+}
+
+@inline(always)
+pub fn GenlHeader.write_into(h: GenlHeader, mut dst: [u8]) fails { NetlinkError } {
+    if dst.len() < GENL_HEADER_LEN {
+        fail .BufferTooSmall { needed: GENL_HEADER_LEN, available: dst.len() }
+    }
+    dst[0u64] = h.cmd
+    dst[1u64] = h.version
+    std.bytes.store_u16_le_slice(mut dst, 2u64, h.reserved)
+}
+
+/// Zero-copy Generic Netlink payload view (`GenlHeader` + optional user header + NLA slice).
+@derive(Copy, Eq)
+pub struct GenlMessageView {
+    pub header: GenlHeader
+    /// Optional family-specific user header bytes (empty for standard Generic Netlink families).
+    pub user_header: [u8]
+    /// Zero-copy slice of trailing Netlink attributes.
+    pub nlas: [u8]
+}
+
+/// Parse a standard Generic Netlink payload (4-byte `genlmsghdr` followed directly by NLAs).
+@inline(always)
+pub fn GenlMessageView.parse(
+    payload: [u8],
+) -> GenlMessageView from { payload } fails { NetlinkError } {
+    let header: GenlHeader = GenlHeader.parse(payload)?
+    let n: u64 = payload.len()
+    GenlMessageView {
+        header,
+        user_header: payload[GENL_HEADER_LEN..GENL_HEADER_LEN],
+        nlas: payload[GENL_HEADER_LEN..n],
+    }
+}
+
+/// Parse a Generic Netlink payload with an additional family-specific user header of `user_hdr_len` bytes
+/// (padded to `NLMSG_ALIGN(user_hdr_len)` before NLAs, per `GENL_HDRLEN + NLMSG_ALIGN(hdrsize)`).
+pub fn GenlMessageView.parse_with_user_hdr(
+    payload: [u8],
+    user_hdr_len: u64,
+) -> GenlMessageView from { payload } fails { NetlinkError } {
+    let header: GenlHeader = GenlHeader.parse(payload)?
+    let aligned_user: u64 = nlmsg_align_checked(user_hdr_len)?
+    let total_hdr: u64 = checked_add_u64(GENL_HEADER_LEN, aligned_user)?
+    let n: u64 = payload.len()
+    if n < total_hdr {
+        fail .InvalidSubsystemHeader { expected: total_hdr, actual: n }
+    }
+    let user_end: u64 = GENL_HEADER_LEN + user_hdr_len
+    GenlMessageView {
+        header,
+        user_header: payload[GENL_HEADER_LEN..user_end],
+        nlas: payload[total_hdr..n],
+    }
+}
+
+/// Zero-allocation iterator over the Generic Netlink attributes in `v.nlas`.
+@inline(always)
+pub fn GenlMessageView.nla_iter(v: GenlMessageView) -> NlaIter from { v } {
+    NlaIter.new(v.nlas)
+}
+
+// ---------------------------------------------------------------------------
+// Route Netlink: `struct ifinfomsg` (16 bytes)
+// ---------------------------------------------------------------------------
+
+/// 16-byte Route Netlink link header (`linux/rtnetlink.h`: `struct ifinfomsg`).
+@derive(Copy, Eq, Show)
+pub struct IfInfoHeader {
+    pub family: u8
+    pub pad: u8
+    pub link_type: u16
+    pub index: i32
+    pub flags: u32
+    pub change: u32
+}
+
+@inline(always)
+pub fn IfInfoHeader.new(
+    family: u8,
+    link_type: u16,
+    index: i32,
+    flags: u32,
+    change: u32,
+) -> IfInfoHeader {
+    IfInfoHeader { family, pad: 0u8, link_type, index, flags, change }
+}
+
+@inline(always)
+pub fn IfInfoHeader.parse(buf: [u8]) -> IfInfoHeader fails { NetlinkError } {
+    if buf.len() < IFINFO_HEADER_LEN {
+        fail .InvalidSubsystemHeader { expected: IFINFO_HEADER_LEN, actual: buf.len() }
+    }
+    IfInfoHeader {
+        family: buf[0u64],
+        pad: buf[1u64],
+        link_type: std.bytes.load_u16_le(buf, 2u64),
+        index: std.bytes.load_i32_le(buf, 4u64),
+        flags: std.bytes.load_u32_le(buf, 8u64),
+        change: std.bytes.load_u32_le(buf, 12u64),
+    }
+}
+
+@inline(always)
+pub fn IfInfoHeader.write_into(h: IfInfoHeader, mut dst: [u8]) fails { NetlinkError } {
+    if dst.len() < IFINFO_HEADER_LEN {
+        fail .BufferTooSmall { needed: IFINFO_HEADER_LEN, available: dst.len() }
+    }
+    dst[0u64] = h.family
+    dst[1u64] = h.pad
+    std.bytes.store_u16_le_slice(mut dst, 2u64, h.link_type)
+    std.bytes.store_u32_le_slice(mut dst, 4u64, h.index.to_u32())
+    std.bytes.store_u32_le_slice(mut dst, 8u64, h.flags)
+    std.bytes.store_u32_le_slice(mut dst, 12u64, h.change)
+}
+
+/// Zero-copy view of a Route Netlink link message (`IfInfoHeader` + trailing `IFLA_*` NLAs).
+@derive(Copy, Eq)
+pub struct IfInfoMessageView {
+    pub header: IfInfoHeader
+    pub nlas: [u8]
+}
+
+@inline(always)
+pub fn IfInfoMessageView.parse(
+    payload: [u8],
+) -> IfInfoMessageView from { payload } fails { NetlinkError } {
+    let header: IfInfoHeader = IfInfoHeader.parse(payload)?
+    IfInfoMessageView {
+        header,
+        nlas: payload[IFINFO_HEADER_LEN..payload.len()],
+    }
+}
+
+@inline(always)
+pub fn IfInfoMessageView.nla_iter(v: IfInfoMessageView) -> NlaIter from { v } {
+    NlaIter.new(v.nlas)
+}
+
+// ---------------------------------------------------------------------------
+// Route Netlink: `struct ifaddrmsg` (8 bytes)
+// ---------------------------------------------------------------------------
+
+/// 8-byte Route Netlink interface address header (`linux/if_addr.h`: `struct ifaddrmsg`).
+@derive(Copy, Eq, Show)
+pub struct IfAddrHeader {
+    pub family: u8
+    pub prefix_len: u8
+    pub flags: u8
+    pub scope: u8
+    pub index: u32
+}
+
+@inline(always)
+pub fn IfAddrHeader.new(
+    family: u8,
+    prefix_len: u8,
+    flags: u8,
+    scope: u8,
+    index: u32,
+) -> IfAddrHeader {
+    IfAddrHeader { family, prefix_len, flags, scope, index }
+}
+
+@inline(always)
+pub fn IfAddrHeader.parse(buf: [u8]) -> IfAddrHeader fails { NetlinkError } {
+    if buf.len() < IFADDR_HEADER_LEN {
+        fail .InvalidSubsystemHeader { expected: IFADDR_HEADER_LEN, actual: buf.len() }
+    }
+    IfAddrHeader {
+        family: buf[0u64],
+        prefix_len: buf[1u64],
+        flags: buf[2u64],
+        scope: buf[3u64],
+        index: std.bytes.load_u32_le(buf, 4u64),
+    }
+}
+
+@inline(always)
+pub fn IfAddrHeader.write_into(h: IfAddrHeader, mut dst: [u8]) fails { NetlinkError } {
+    if dst.len() < IFADDR_HEADER_LEN {
+        fail .BufferTooSmall { needed: IFADDR_HEADER_LEN, available: dst.len() }
+    }
+    dst[0u64] = h.family
+    dst[1u64] = h.prefix_len
+    dst[2u64] = h.flags
+    dst[3u64] = h.scope
+    std.bytes.store_u32_le_slice(mut dst, 4u64, h.index)
+}
+
+/// Zero-copy view of a Route Netlink address message (`IfAddrHeader` + trailing `IFA_*` NLAs).
+@derive(Copy, Eq)
+pub struct IfAddrMessageView {
+    pub header: IfAddrHeader
+    pub nlas: [u8]
+}
+
+@inline(always)
+pub fn IfAddrMessageView.parse(
+    payload: [u8],
+) -> IfAddrMessageView from { payload } fails { NetlinkError } {
+    let header: IfAddrHeader = IfAddrHeader.parse(payload)?
+    IfAddrMessageView {
+        header,
+        nlas: payload[IFADDR_HEADER_LEN..payload.len()],
+    }
+}
+
+@inline(always)
+pub fn IfAddrMessageView.nla_iter(v: IfAddrMessageView) -> NlaIter from { v } {
+    NlaIter.new(v.nlas)
+}
+
+// ---------------------------------------------------------------------------
+// Route Netlink: `struct rtmsg` (12 bytes)
+// ---------------------------------------------------------------------------
+
+/// 12-byte Route Netlink routing table header (`linux/rtnetlink.h`: `struct rtmsg`).
+@derive(Copy, Eq, Show)
+pub struct RouteHeader {
+    pub family: u8
+    pub dst_len: u8
+    pub src_len: u8
+    pub tos: u8
+    pub table: u8
+    pub protocol: u8
+    pub scope: u8
+    pub route_type: u8
+    pub flags: u32
+}
+
+@inline(always)
+pub fn RouteHeader.new(
+    family: u8,
+    dst_len: u8,
+    src_len: u8,
+    tos: u8,
+    table: u8,
+    protocol: u8,
+    scope: u8,
+    route_type: u8,
+    flags: u32,
+) -> RouteHeader {
+    RouteHeader { family, dst_len, src_len, tos, table, protocol, scope, route_type, flags }
+}
+
+@inline(always)
+pub fn RouteHeader.parse(buf: [u8]) -> RouteHeader fails { NetlinkError } {
+    if buf.len() < ROUTE_HEADER_LEN {
+        fail .InvalidSubsystemHeader { expected: ROUTE_HEADER_LEN, actual: buf.len() }
+    }
+    RouteHeader {
+        family: buf[0u64],
+        dst_len: buf[1u64],
+        src_len: buf[2u64],
+        tos: buf[3u64],
+        table: buf[4u64],
+        protocol: buf[5u64],
+        scope: buf[6u64],
+        route_type: buf[7u64],
+        flags: std.bytes.load_u32_le(buf, 8u64),
+    }
+}
+
+@inline(always)
+pub fn RouteHeader.write_into(h: RouteHeader, mut dst: [u8]) fails { NetlinkError } {
+    if dst.len() < ROUTE_HEADER_LEN {
+        fail .BufferTooSmall { needed: ROUTE_HEADER_LEN, available: dst.len() }
+    }
+    dst[0u64] = h.family
+    dst[1u64] = h.dst_len
+    dst[2u64] = h.src_len
+    dst[3u64] = h.tos
+    dst[4u64] = h.table
+    dst[5u64] = h.protocol
+    dst[6u64] = h.scope
+    dst[7u64] = h.route_type
+    std.bytes.store_u32_le_slice(mut dst, 8u64, h.flags)
+}
+
+/// Zero-copy view of a Route Netlink route message (`RouteHeader` + trailing `RTA_*` NLAs).
+@derive(Copy, Eq)
+pub struct RouteMessageView {
+    pub header: RouteHeader
+    pub nlas: [u8]
+}
+
+@inline(always)
+pub fn RouteMessageView.parse(
+    payload: [u8],
+) -> RouteMessageView from { payload } fails { NetlinkError } {
+    let header: RouteHeader = RouteHeader.parse(payload)?
+    RouteMessageView {
+        header,
+        nlas: payload[ROUTE_HEADER_LEN..payload.len()],
+    }
+}
+
+@inline(always)
+pub fn RouteMessageView.nla_iter(v: RouteMessageView) -> NlaIter from { v } {
+    NlaIter.new(v.nlas)
+}
+
+// ---------------------------------------------------------------------------
+// Route Netlink: `struct ndmsg` (12 bytes)
+// ---------------------------------------------------------------------------
+
+/// 12-byte Route Netlink neighbour discovery header (`linux/neighbour.h`: `struct ndmsg`).
+@derive(Copy, Eq, Show)
+pub struct NeighbourHeader {
+    pub family: u8
+    pub pad1: u8
+    pub pad2: u16
+    pub ifindex: i32
+    pub state: u16
+    pub flags: u8
+    pub ndm_type: u8
+}
+
+@inline(always)
+pub fn NeighbourHeader.new(
+    family: u8,
+    ifindex: i32,
+    state: u16,
+    flags: u8,
+    ndm_type: u8,
+) -> NeighbourHeader {
+    NeighbourHeader { family, pad1: 0u8, pad2: 0u16, ifindex, state, flags, ndm_type }
+}
+
+@inline(always)
+pub fn NeighbourHeader.parse(buf: [u8]) -> NeighbourHeader fails { NetlinkError } {
+    if buf.len() < NEIGHBOUR_HEADER_LEN {
+        fail .InvalidSubsystemHeader { expected: NEIGHBOUR_HEADER_LEN, actual: buf.len() }
+    }
+    NeighbourHeader {
+        family: buf[0u64],
+        pad1: buf[1u64],
+        pad2: std.bytes.load_u16_le(buf, 2u64),
+        ifindex: std.bytes.load_i32_le(buf, 4u64),
+        state: std.bytes.load_u16_le(buf, 8u64),
+        flags: buf[10u64],
+        ndm_type: buf[11u64],
+    }
+}
+
+@inline(always)
+pub fn NeighbourHeader.write_into(h: NeighbourHeader, mut dst: [u8]) fails { NetlinkError } {
+    if dst.len() < NEIGHBOUR_HEADER_LEN {
+        fail .BufferTooSmall { needed: NEIGHBOUR_HEADER_LEN, available: dst.len() }
+    }
+    dst[0u64] = h.family
+    dst[1u64] = h.pad1
+    std.bytes.store_u16_le_slice(mut dst, 2u64, h.pad2)
+    std.bytes.store_u32_le_slice(mut dst, 4u64, h.ifindex.to_u32())
+    std.bytes.store_u16_le_slice(mut dst, 8u64, h.state)
+    dst[10u64] = h.flags
+    dst[11u64] = h.ndm_type
+}
+
+/// Zero-copy view of a Route Netlink neighbour message (`NeighbourHeader` + trailing `NDA_*` NLAs).
+@derive(Copy, Eq)
+pub struct NeighbourMessageView {
+    pub header: NeighbourHeader
+    pub nlas: [u8]
+}
+
+@inline(always)
+pub fn NeighbourMessageView.parse(
+    payload: [u8],
+) -> NeighbourMessageView from { payload } fails { NetlinkError } {
+    let header: NeighbourHeader = NeighbourHeader.parse(payload)?
+    NeighbourMessageView {
+        header,
+        nlas: payload[NEIGHBOUR_HEADER_LEN..payload.len()],
+    }
+}
+
+@inline(always)
+pub fn NeighbourMessageView.nla_iter(v: NeighbourMessageView) -> NlaIter from { v } {
+    NlaIter.new(v.nlas)
+}
+
+// ---------------------------------------------------------------------------
+// Unified Rtnetlink Header Tagged Union (for NetlinkWriter.write_rtnetlink)
+// ---------------------------------------------------------------------------
+
+/// Tagged union of Route Netlink subsystem headers (`ifinfomsg`, `ifaddrmsg`, `rtmsg`, `ndmsg`).
+@derive(Copy, Eq, Show)
+pub enum RtnetlinkHeader {
+    IfInfo(IfInfoHeader)
+    IfAddr(IfAddrHeader)
+    Route(RouteHeader)
+    Neighbour(NeighbourHeader)
+}
+
+@inline(always)
+pub fn RtnetlinkHeader.encoded_len(h: RtnetlinkHeader) -> u64 {
+    match h {
+        .IfInfo(_) => IFINFO_HEADER_LEN,
+        .IfAddr(_) => IFADDR_HEADER_LEN,
+        .Route(_) => ROUTE_HEADER_LEN,
+        .Neighbour(_) => NEIGHBOUR_HEADER_LEN,
+    }
+}
+
+@inline(always)
+pub fn RtnetlinkHeader.write_into(h: RtnetlinkHeader, mut dst: [u8]) fails { NetlinkError } {
+    match h {
+        .IfInfo(x) => x.write_into(mut dst)?,
+        .IfAddr(x) => x.write_into(mut dst)?,
+        .Route(x) => x.write_into(mut dst)?,
+        .Neighbour(x) => x.write_into(mut dst)?,
+    }
+}
