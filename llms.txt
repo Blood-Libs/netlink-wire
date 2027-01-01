@@ -1,0 +1,27 @@
+# netlink-wire (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc Linux Kernel RFC 3549 Netlink & NLA codec: multi-message framing, ExtAck, nested NLAs, Generic/rtnetlink headers & SliceNetlinkWriter
+
+- Version: v0.1.0
+- Package name: netlink_wire
+- Install: `blood pkg add github:Blood-Libs/netlink-wire@v0.1.0 --name netlink_wire`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Systems, Binaries & Infra
+- Repository: https://github.com/Blood-Libs/netlink-wire
+- Docs: https://blood-libs.github.io/netlink-wire/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.153 ms vs Rust 0.156 ms (1.02x Rust/Blood)
+- WASM32: Blood 0.160 ms vs Rust 0.204 ms
+- Native ELF: Blood 145.6 KiB vs Rust 306.5 KiB (-53%)
+- Peak RSS: Blood 1860 KiB vs Rust 2412 KiB (-23%)
+
+## Modules (6 source files, 4817 LOC, 29 pub fn)
+- `constants.blood` (307 LOC, 0 pub fn, 162 pub types)
+- `error.blood` (127 LOC, 8 pub fn, 1 pub types)
+- `message.blood` (602 LOC, 1 pub fn, 8 pub types)
+- `nla.blood` (574 LOC, 20 pub fn, 6 pub types)
+- `subsystems.blood` (452 LOC, 0 pub fn, 11 pub types)
+- `writer.blood` (1176 LOC, 0 pub fn, 5 pub types)
